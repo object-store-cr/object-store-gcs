@@ -1,0 +1,16 @@
+name: object-store-gcs
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Google Cloud Storage (GCS) ObjectStore driver with Service Account JWT / Workload Identity auth, Range reads, conditional CAS, and Resumable Multipart Upload.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  object-store:
+    github: querious-cr/object-store
+    branch: main

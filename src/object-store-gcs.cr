@@ -1,0 +1,6 @@
+require "object-store"
+require "./object_store/gcs/jwt"
+require "./object_store/gcs/credentials"
+require "./object_store/gcs/connection_pool"
+require "./object_store/gcs/multipart"
+require "./object_store/gcs_store"
