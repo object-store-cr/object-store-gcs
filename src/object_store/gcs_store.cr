@@ -136,142 +136,588 @@ module ObjectStore
 
     # Parses a GCS JSON object metadata document into `ObjectMeta`.
     def self.parse_object_meta(json_body : String, fallback_path : String = "", strip_prefix : String = "") : ObjectMeta
-      parsed = JSON.parse(json_body)
-      parse_object_meta_any(parsed, fallback_path: fallback_path, strip_prefix: strip_prefix)
+      scanner = ListJsonScanner.new(json_body)
+      scanner.parse_single_object(fallback_path: fallback_path, strip_prefix: strip_prefix)
     end
 
     # Parses a GCS JSON `objects.list` response page into `ListPage`.
     def self.parse_list_json(json_body : String, strip_prefix : String = "") : ListPage
-      items = [] of ObjectMeta
-      prefixes = [] of String
-      next_page_token : String? = nil
+      scanner = ListJsonScanner.new(json_body)
+      scanner.parse_list_page(strip_prefix: strip_prefix)
+    end
 
-      pull = JSON::PullParser.new(json_body)
-      pull.read_object do |key|
-        case key
-        when "nextPageToken"
-          val = pull.read_string_or_null
-          next_page_token = val if val && !val.empty?
-        when "prefixes"
-          if pull.kind.null?
-            pull.read_null
-          else
-            pull.read_array do
-              raw_prefix = pull.read_string
-              prefixes << strip_store_prefix(raw_prefix, strip_prefix)
-            end
-          end
-        when "items"
-          if pull.kind.null?
-            pull.read_null
-          else
-            pull.read_array do
-              name = ""
-              size = 0_i64
-              etag : String? = nil
-              generation : String? = nil
-              updated : Time? = nil
-              pull.read_object do |field|
-                case field
-                when "name"
-                  name = pull.read_string_or_null || ""
-                when "size"
-                  size = read_json_int64(pull)
-                when "etag"
-                  etag = pull.read_string_or_null
-                when "generation"
-                  generation = read_json_string_or_int(pull)
-                when "updated"
-                  if ts = pull.read_string_or_null
-                    updated = parse_rfc3339_quietly(ts)
-                  end
-                else
-                  pull.skip
-                end
+    # Fast, RFC 8259-compliant streaming UTF-8 JSON scanner for GCS metadata
+    # and `objects.list` payloads. Avoids allocating key strings, skipped values,
+    # and intermediate strings for numeric sizes and RFC 3339 timestamps.
+    private struct ListJsonScanner
+      @ptr : UInt8*
+      @len : Int32
+      @pos : Int32
+
+      def initialize(json : String)
+        @ptr = json.to_unsafe
+        @len = json.bytesize
+        @pos = 0
+      end
+
+      def parse_list_page(strip_prefix : String) : ListPage
+        estimated_items = @len >= 512 ? Math.min(@len // 210, 4096) : 8
+        items = Array(ObjectMeta).new(estimated_items)
+        prefixes = [] of String
+        next_page_token : String? = nil
+
+        skip_ws
+        expect_byte('{'.ord.to_u8)
+        skip_ws
+        if @pos < @len && @ptr[@pos] == '}'.ord.to_u8
+          @pos += 1
+          return ListPage.new(items: items, prefixes: prefixes, next_page_token: next_page_token)
+        end
+
+        loop do
+          skip_ws
+          kstart, klen, kesc = scan_string_bounds
+          skip_ws
+          expect_byte(':'.ord.to_u8)
+          skip_ws
+
+          if !kesc
+            if klen == 5 && match_bytes?(kstart, "items")
+              read_items_array(items, strip_prefix)
+            elsif klen == 8 && match_bytes?(kstart, "prefixes")
+              read_prefixes_array(prefixes, strip_prefix)
+            elsif klen == 13 && match_bytes?(kstart, "nextPageToken")
+              if val = read_string_or_null
+                next_page_token = val unless val.empty?
               end
-              items << ObjectMeta.new(
-                path: strip_store_prefix(name, strip_prefix),
-                size: size,
-                last_modified: updated,
-                e_tag: etag,
-                version: generation,
-              )
+            else
+              skip_value
+            end
+          else
+            case decode_string(kstart, klen, true)
+            when "items"
+              read_items_array(items, strip_prefix)
+            when "prefixes"
+              read_prefixes_array(prefixes, strip_prefix)
+            when "nextPageToken"
+              if val = read_string_or_null
+                next_page_token = val unless val.empty?
+              end
+            else
+              skip_value
             end
           end
-        else
-          pull.skip
+
+          skip_ws
+          break unless consume_comma_or_end('}'.ord.to_u8)
+        end
+
+        ListPage.new(items: items, prefixes: prefixes, next_page_token: next_page_token)
+      end
+
+      def parse_single_object(fallback_path : String, strip_prefix : String) : ObjectMeta
+        skip_ws
+        read_object_meta(fallback_path: fallback_path, strip_prefix: strip_prefix)
+      end
+
+      private def read_prefixes_array(prefixes : Array(String), strip_prefix : String) : Nil
+        if @pos < @len && @ptr[@pos] == 'n'.ord.to_u8
+          expect_null
+          return
+        end
+        expect_byte('['.ord.to_u8)
+        skip_ws
+        if @pos < @len && @ptr[@pos] == ']'.ord.to_u8
+          @pos += 1
+          return
+        end
+        loop do
+          skip_ws
+          sstart, slen, sesc = scan_string_bounds
+          prefixes << decode_string(sstart, slen, sesc, strip_prefix)
+          skip_ws
+          break unless consume_comma_or_end(']'.ord.to_u8)
         end
       end
 
-      ListPage.new(items: items, prefixes: prefixes, next_page_token: next_page_token)
-    end
+      private def read_items_array(items : Array(ObjectMeta), strip_prefix : String) : Nil
+        if @pos < @len && @ptr[@pos] == 'n'.ord.to_u8
+          expect_null
+          return
+        end
+        expect_byte('['.ord.to_u8)
+        skip_ws
+        if @pos < @len && @ptr[@pos] == ']'.ord.to_u8
+          @pos += 1
+          return
+        end
+        loop do
+          skip_ws
+          items << read_object_meta(fallback_path: "", strip_prefix: strip_prefix)
+          skip_ws
+          break unless consume_comma_or_end(']'.ord.to_u8)
+        end
+      end
 
-    private def self.read_json_int64(pull : JSON::PullParser) : Int64
-      case pull.kind
-      when .int?
-        pull.read_int
-      when .string?
-        pull.read_string.to_i64? || 0_i64
-      when .null?
-        pull.read_null
-        0_i64
-      else
-        pull.skip
-        0_i64
+      @[AlwaysInline]
+      private def read_object_meta(fallback_path : String, strip_prefix : String) : ObjectMeta
+        expect_byte('{'.ord.to_u8)
+        name : String? = nil
+        size = 0_i64
+        etag : String? = nil
+        generation : String? = nil
+        updated : Time? = nil
+
+        skip_ws
+        if @pos < @len && @ptr[@pos] == '}'.ord.to_u8
+          @pos += 1
+          return ObjectMeta.new(
+            path: GCSObjectStore.strip_store_prefix(fallback_path, strip_prefix),
+            size: size,
+            last_modified: updated,
+            e_tag: etag,
+            version: generation,
+          )
+        end
+
+        ptr = @ptr
+        loop do
+          skip_ws
+          kstart, klen, kesc = scan_string_bounds
+          skip_ws
+          expect_byte(':'.ord.to_u8)
+          skip_ws
+
+          if !kesc
+            case klen
+            when 4
+              b0 = ptr[kstart]
+              if b0 == 'n'.ord.to_u8 && ptr[kstart + 1] == 'a'.ord.to_u8 && ptr[kstart + 2] == 'm'.ord.to_u8 && ptr[kstart + 3] == 'e'.ord.to_u8
+                name = read_string_or_null(strip_prefix)
+              elsif b0 == 's'.ord.to_u8 && ptr[kstart + 1] == 'i'.ord.to_u8 && ptr[kstart + 2] == 'z'.ord.to_u8 && ptr[kstart + 3] == 'e'.ord.to_u8
+                size = read_int64_value
+              elsif b0 == 'e'.ord.to_u8 && ptr[kstart + 1] == 't'.ord.to_u8 && ptr[kstart + 2] == 'a'.ord.to_u8 && ptr[kstart + 3] == 'g'.ord.to_u8
+                etag = read_string_or_null
+              else
+                skip_value
+              end
+            when 7
+              if match_bytes?(kstart, "updated")
+                updated = read_rfc3339_value
+              else
+                skip_value
+              end
+            when 10
+              if match_bytes?(kstart, "generation")
+                generation = read_string_or_int
+              else
+                skip_value
+              end
+            else
+              skip_value
+            end
+          else
+            case decode_string(kstart, klen, true)
+            when "name"
+              name = read_string_or_null(strip_prefix)
+            when "size"
+              size = read_int64_value
+            when "etag"
+              etag = read_string_or_null
+            when "generation"
+              generation = read_string_or_int
+            when "updated"
+              updated = read_rfc3339_value
+            else
+              skip_value
+            end
+          end
+
+          skip_ws
+          break unless consume_comma_or_end('}'.ord.to_u8)
+        end
+
+        resolved_path = name || (fallback_path.empty? ? "" : GCSObjectStore.strip_store_prefix(fallback_path, strip_prefix))
+        ObjectMeta.new(
+          path: resolved_path,
+          size: size,
+          last_modified: updated,
+          e_tag: etag,
+          version: generation,
+        )
+      end
+
+      @[AlwaysInline]
+      private def skip_ws : Nil
+        ptr = @ptr
+        pos = @pos
+        len = @len
+        while pos < len
+          b = ptr[pos]
+          break if b > 0x20_u8 || (b != 0x20_u8 && b != 0x0a_u8 && b != 0x0d_u8 && b != 0x09_u8)
+          pos += 1
+        end
+        @pos = pos
+      end
+
+      @[AlwaysInline]
+      private def expect_byte(expected : UInt8) : Nil
+        if @pos >= @len || @ptr[@pos] != expected
+          raise JSON::ParseException.new("Unexpected token in GCS JSON", 1, @pos + 1)
+        end
+        @pos += 1
+      end
+
+      @[AlwaysInline]
+      private def consume_comma_or_end(closing : UInt8) : Bool
+        if @pos >= @len
+          raise JSON::ParseException.new("Unexpected EOF in GCS JSON", 1, @pos + 1)
+        end
+        b = @ptr[@pos]
+        if b == ','.ord.to_u8
+          @pos += 1
+          true
+        elsif b == closing
+          @pos += 1
+          false
+        else
+          raise JSON::ParseException.new("Expected ',' or '#{closing.chr}' in GCS JSON", 1, @pos + 1)
+        end
+      end
+
+      @[AlwaysInline]
+      private def expect_null : Nil
+        if @pos + 4 > @len ||
+           @ptr[@pos] != 'n'.ord.to_u8 ||
+           @ptr[@pos + 1] != 'u'.ord.to_u8 ||
+           @ptr[@pos + 2] != 'l'.ord.to_u8 ||
+           @ptr[@pos + 3] != 'l'.ord.to_u8
+          raise JSON::ParseException.new("Expected null in GCS JSON", 1, @pos + 1)
+        end
+        @pos += 4
+      end
+
+      @[AlwaysInline]
+      private def match_bytes?(start : Int32, literal : String) : Bool
+        LibC.memcmp(@ptr + start, literal.to_unsafe, literal.bytesize) == 0
+      end
+
+      @[AlwaysInline]
+      private def scan_string_bounds : {Int32, Int32, Bool}
+        ptr = @ptr
+        pos = @pos
+        len = @len
+        if pos >= len || ptr[pos] != '"'.ord.to_u8
+          raise JSON::ParseException.new("Expected string in GCS JSON", 1, pos + 1)
+        end
+        pos += 1
+        start = pos
+        while pos < len
+          b = ptr[pos]
+          if b == '"'.ord.to_u8
+            @pos = pos + 1
+            return {start, pos - start, false}
+          elsif b == '\\'.ord.to_u8
+            return scan_escaped_string_bounds(start, pos)
+          end
+          pos += 1
+        end
+        raise JSON::ParseException.new("Unterminated string in GCS JSON", 1, pos + 1)
+      end
+
+      private def scan_escaped_string_bounds(start : Int32, pos : Int32) : {Int32, Int32, Bool}
+        ptr = @ptr
+        len = @len
+        while pos < len
+          b = ptr[pos]
+          if b == '"'.ord.to_u8
+            @pos = pos + 1
+            return {start, pos - start, true}
+          elsif b == '\\'.ord.to_u8
+            pos += 2
+            next
+          end
+          pos += 1
+        end
+        raise JSON::ParseException.new("Unterminated escaped string in GCS JSON", 1, pos + 1)
+      end
+
+      @[AlwaysInline]
+      private def skip_string : Nil
+        ptr = @ptr
+        pos = @pos + 1
+        len = @len
+        while pos < len
+          b = ptr[pos]
+          if b == '"'.ord.to_u8
+            @pos = pos + 1
+            return
+          elsif b == '\\'.ord.to_u8
+            pos += 2
+            next
+          end
+          pos += 1
+        end
+        raise JSON::ParseException.new("Unterminated string in GCS JSON", 1, pos + 1)
+      end
+
+      private def skip_value : Nil
+        skip_ws
+        if @pos >= @len
+          raise JSON::ParseException.new("Unexpected EOF in GCS JSON", 1, @pos + 1)
+        end
+        b = @ptr[@pos]
+        if b == '"'.ord.to_u8
+          skip_string
+        elsif b == '{'.ord.to_u8
+          skip_container('{'.ord.to_u8, '}'.ord.to_u8)
+        elsif b == '['.ord.to_u8
+          skip_container('['.ord.to_u8, ']'.ord.to_u8)
+        elsif b == 't'.ord.to_u8
+          raise JSON::ParseException.new("Invalid literal", 1, @pos + 1) unless @pos + 4 <= @len && match_bytes?(@pos, "true")
+          @pos += 4
+        elsif b == 'f'.ord.to_u8
+          raise JSON::ParseException.new("Invalid literal", 1, @pos + 1) unless @pos + 5 <= @len && match_bytes?(@pos, "false")
+          @pos += 5
+        elsif b == 'n'.ord.to_u8
+          expect_null
+        elsif b == '-'.ord.to_u8 || (b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8)
+          skip_number
+        else
+          raise JSON::ParseException.new("Unexpected token in GCS JSON", 1, @pos + 1)
+        end
+      end
+
+      private def skip_container(open_b : UInt8, close_b : UInt8) : Nil
+        ptr = @ptr
+        len = @len
+        @pos += 1
+        depth = 1
+        while @pos < len && depth > 0
+          b = ptr[@pos]
+          if b == '"'.ord.to_u8
+            skip_string
+            next
+          elsif b == open_b
+            depth += 1
+          elsif b == close_b
+            depth -= 1
+          end
+          @pos += 1
+        end
+        raise JSON::ParseException.new("Unterminated container in GCS JSON", 1, @pos + 1) if depth != 0
+      end
+
+      private def skip_number : Nil
+        ptr = @ptr
+        pos = @pos
+        len = @len
+        pos += 1 if pos < len && ptr[pos] == '-'.ord.to_u8
+        while pos < len
+          b = ptr[pos]
+          if (b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8) ||
+             b == '.'.ord.to_u8 || b == 'e'.ord.to_u8 || b == 'E'.ord.to_u8 ||
+             b == '+'.ord.to_u8 || b == '-'.ord.to_u8
+            pos += 1
+          else
+            break
+          end
+        end
+        @pos = pos
+      end
+
+      @[AlwaysInline]
+      private def read_string_or_null(strip_prefix : String = "") : String?
+        if @pos >= @len
+          raise JSON::ParseException.new("Unexpected EOF in GCS JSON", 1, @pos + 1)
+        end
+        b = @ptr[@pos]
+        if b == '"'.ord.to_u8
+          sstart, slen, sesc = scan_string_bounds
+          decode_string(sstart, slen, sesc, strip_prefix)
+        elsif b == 'n'.ord.to_u8
+          expect_null
+          nil
+        else
+          raise JSON::ParseException.new("Expected string or null in GCS JSON", 1, @pos + 1)
+        end
+      end
+
+      @[AlwaysInline]
+      private def read_int64_value : Int64
+        if @pos >= @len
+          raise JSON::ParseException.new("Unexpected EOF in GCS JSON", 1, @pos + 1)
+        end
+        b = @ptr[@pos]
+        if b == '"'.ord.to_u8
+          sstart, slen, sesc = scan_string_bounds
+          if !sesc
+            parse_ascii_i64(@ptr + sstart, slen) || 0_i64
+          else
+            decode_string(sstart, slen, true).to_i64? || 0_i64
+          end
+        elsif b == '-'.ord.to_u8 || (b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8)
+          start = @pos
+          skip_number
+          parse_ascii_i64(@ptr + start, @pos - start) || 0_i64
+        elsif b == 'n'.ord.to_u8
+          expect_null
+          0_i64
+        else
+          skip_value
+          0_i64
+        end
+      end
+
+      @[AlwaysInline]
+      private def read_string_or_int : String?
+        if @pos >= @len
+          raise JSON::ParseException.new("Unexpected EOF in GCS JSON", 1, @pos + 1)
+        end
+        b = @ptr[@pos]
+        if b == '"'.ord.to_u8
+          sstart, slen, sesc = scan_string_bounds
+          decode_string(sstart, slen, sesc)
+        elsif b == '-'.ord.to_u8 || (b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8)
+          start = @pos
+          skip_number
+          String.new(Slice.new(@ptr + start, @pos - start))
+        elsif b == 'n'.ord.to_u8
+          expect_null
+          nil
+        else
+          skip_value
+          nil
+        end
+      end
+
+      @[AlwaysInline]
+      private def read_rfc3339_value : Time?
+        if @pos >= @len
+          raise JSON::ParseException.new("Unexpected EOF in GCS JSON", 1, @pos + 1)
+        end
+        b = @ptr[@pos]
+        if b == '"'.ord.to_u8
+          sstart, slen, sesc = scan_string_bounds
+          if !sesc
+            GCSObjectStore.parse_rfc3339_bytes(@ptr + sstart, slen)
+          else
+            GCSObjectStore.parse_rfc3339_quietly(decode_string(sstart, slen, true))
+          end
+        elsif b == 'n'.ord.to_u8
+          expect_null
+          nil
+        else
+          skip_value
+          nil
+        end
+      end
+
+      @[AlwaysInline]
+      private def decode_string(start : Int32, slen : Int32, has_escape : Bool, strip_prefix : String = "") : String
+        unless has_escape
+          if !strip_prefix.empty?
+            plen = strip_prefix.bytesize
+            if slen >= plen && LibC.memcmp(@ptr + start, strip_prefix.to_unsafe, plen) == 0
+              start += plen
+              slen -= plen
+            end
+          end
+          return "" if slen == 0
+          return String.new(Slice.new(@ptr + start, slen))
+        end
+
+        unescaped = unescape_json_string(start, slen)
+        strip_prefix.empty? ? unescaped : GCSObjectStore.strip_store_prefix(unescaped, strip_prefix)
+      end
+
+      private def unescape_json_string(start : Int32, slen : Int32) : String
+        ptr = @ptr
+        i = start
+        end_pos = start + slen
+        String.build(slen) do |io|
+          while i < end_pos
+            b = ptr[i]
+            if b == '\\'.ord.to_u8
+              i += 1
+              raise JSON::ParseException.new("Invalid escape in GCS JSON", 1, i) if i >= end_pos
+              esc = ptr[i]
+              case esc
+              when '"'.ord.to_u8  then io.write_byte('"'.ord.to_u8)
+              when '\\'.ord.to_u8 then io.write_byte('\\'.ord.to_u8)
+              when '/'.ord.to_u8  then io.write_byte('/'.ord.to_u8)
+              when 'b'.ord.to_u8  then io.write_byte(0x08_u8)
+              when 'f'.ord.to_u8  then io.write_byte(0x0c_u8)
+              when 'n'.ord.to_u8  then io.write_byte('\n'.ord.to_u8)
+              when 'r'.ord.to_u8  then io.write_byte('\r'.ord.to_u8)
+              when 't'.ord.to_u8  then io.write_byte('\t'.ord.to_u8)
+              when 'u'.ord.to_u8
+                raise JSON::ParseException.new("Invalid unicode escape", 1, i) if i + 4 >= end_pos
+                cp = parse_hex4(ptr + i + 1)
+                i += 4
+                if cp >= 0xD800 && cp <= 0xDBFF && i + 6 < end_pos && ptr[i + 1] == '\\'.ord.to_u8 && ptr[i + 2] == 'u'.ord.to_u8
+                  low = parse_hex4(ptr + i + 3)
+                  if low >= 0xDC00 && low <= 0xDFFF
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+                    i += 6
+                  end
+                end
+                io << cp.unsafe_chr
+              else
+                raise JSON::ParseException.new("Unknown escape sequence", 1, i)
+              end
+              i += 1
+            else
+              seg_start = i
+              while i < end_pos && ptr[i] != '\\'.ord.to_u8
+                i += 1
+              end
+              io.write(Slice.new(ptr + seg_start, i - seg_start))
+            end
+          end
+        end
+      end
+
+      private def parse_hex4(p : UInt8*) : Int32
+        val = 0
+        4.times do |j|
+          b = p[j]
+          d = if b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8
+                (b - '0'.ord.to_u8).to_i32
+              elsif b >= 'a'.ord.to_u8 && b <= 'f'.ord.to_u8
+                (b - 'a'.ord.to_u8).to_i32 + 10
+              elsif b >= 'A'.ord.to_u8 && b <= 'F'.ord.to_u8
+                (b - 'A'.ord.to_u8).to_i32 + 10
+              else
+                raise JSON::ParseException.new("Invalid hex digit in unicode escape", 1, @pos + 1)
+              end
+          val = (val << 4) | d
+        end
+        val
+      end
+
+      @[AlwaysInline]
+      private def parse_ascii_i64(p : UInt8*, n : Int32) : Int64?
+        return nil if n <= 0
+        i = 0
+        neg = false
+        if p[0] == '-'.ord.to_u8
+          neg = true
+          i = 1
+          return nil if n == 1
+        end
+        val = 0_u64
+        while i < n
+          d = p[i] &- '0'.ord.to_u8
+          return nil if d > 9_u8
+          val = val &* 10_u64 &+ d.to_u64
+          i += 1
+        end
+        neg ? -val.to_i64! : val.to_i64!
       end
     end
 
-    private def self.read_json_string_or_int(pull : JSON::PullParser) : String?
-      case pull.kind
-      when .string?
-        pull.read_string
-      when .int?
-        pull.read_int.to_s
-      when .null?
-        pull.read_null
-        nil
-      else
-        pull.skip
-        nil
-      end
-    end
-
-    private def self.parse_object_meta_any(
-      obj : JSON::Any,
-      fallback_path : String = "",
-      strip_prefix : String = "",
-    ) : ObjectMeta
-      raw_name = obj["name"]?.try(&.as_s?) || fallback_path
-      path = strip_store_prefix(raw_name, strip_prefix)
-      size = if sz = obj["size"]?
-               if i = sz.as_i64?
-                 i
-               elsif s = sz.as_s?
-                 s.to_i64? || 0_i64
-               else
-                 0_i64
-               end
-             else
-               0_i64
-             end
-      etag = obj["etag"]?.try(&.as_s?)
-      generation = if g = obj["generation"]?
-                     g.as_s? || g.as_i64?.try(&.to_s)
-                   else
-                     nil
-                   end
-      updated = obj["updated"]?.try(&.as_s?).try { |ts| parse_rfc3339_quietly(ts) }
-
-      ObjectMeta.new(
-        path: path,
-        size: size,
-        last_modified: updated,
-        e_tag: etag,
-        version: generation,
-      )
-    end
-
-    private def self.strip_store_prefix(key : String, prefix_with_slash : String) : String
+    protected def self.strip_store_prefix(key : String, prefix_with_slash : String) : String
       if !prefix_with_slash.empty? && key.starts_with?(prefix_with_slash)
         key[prefix_with_slash.size..]
       else
@@ -279,10 +725,93 @@ module ObjectStore
       end
     end
 
-    private def self.parse_rfc3339_quietly(str : String) : Time?
+    protected def self.parse_rfc3339_quietly(str : String) : Time?
       return nil if str.empty?
-      Time.parse_rfc3339(str)
-    rescue Time::Format::Error
+      parse_rfc3339_bytes(str.to_unsafe, str.bytesize)
+    end
+
+    # Fast inline RFC 3339 UTC byte parser (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`).
+    # Falls back to `Time.parse_rfc3339` for non-UTC offsets or exotic inputs.
+    protected def self.parse_rfc3339_bytes(ptr : UInt8*, len : Int32) : Time?
+      return nil if len == 0
+      if len >= 20 &&
+         ptr[4] == '-'.ord.to_u8 && ptr[7] == '-'.ord.to_u8 &&
+         (ptr[10] == 'T'.ord.to_u8 || ptr[10] == 't'.ord.to_u8 || ptr[10] == ' '.ord.to_u8) &&
+         ptr[13] == ':'.ord.to_u8 && ptr[16] == ':'.ord.to_u8
+        y0 = ptr[0] &- '0'.ord.to_u8
+        y1 = ptr[1] &- '0'.ord.to_u8
+        y2 = ptr[2] &- '0'.ord.to_u8
+        y3 = ptr[3] &- '0'.ord.to_u8
+        m0 = ptr[5] &- '0'.ord.to_u8
+        m1 = ptr[6] &- '0'.ord.to_u8
+        d0 = ptr[8] &- '0'.ord.to_u8
+        d1 = ptr[9] &- '0'.ord.to_u8
+        h0 = ptr[11] &- '0'.ord.to_u8
+        h1 = ptr[12] &- '0'.ord.to_u8
+        mi0 = ptr[14] &- '0'.ord.to_u8
+        mi1 = ptr[15] &- '0'.ord.to_u8
+        s0 = ptr[17] &- '0'.ord.to_u8
+        s1 = ptr[18] &- '0'.ord.to_u8
+
+        if y0 <= 9_u8 && y1 <= 9_u8 && y2 <= 9_u8 && y3 <= 9_u8 &&
+           m0 <= 9_u8 && m1 <= 9_u8 && d0 <= 9_u8 && d1 <= 9_u8 &&
+           h0 <= 9_u8 && h1 <= 9_u8 && mi0 <= 9_u8 && mi1 <= 9_u8 &&
+           s0 <= 9_u8 && s1 <= 9_u8
+          year = y0.to_i32 * 1000 + y1.to_i32 * 100 + y2.to_i32 * 10 + y3.to_i32
+          month = m0.to_i32 * 10 + m1.to_i32
+          day = d0.to_i32 * 10 + d1.to_i32
+          hour = h0.to_i32 * 10 + h1.to_i32
+          minute = mi0.to_i32 * 10 + mi1.to_i32
+          second = s0.to_i32 * 10 + s1.to_i32
+
+          if year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= 31 &&
+             hour <= 23 && minute <= 59 && second <= 59
+            pos = 19
+            ns = 0_i32
+            frac_ok = true
+            if pos < len && ptr[pos] == '.'.ord.to_u8
+              pos += 1
+              frac_digits = 0
+              scale = 100_000_000_i32
+              while pos < len
+                fd = ptr[pos] &- '0'.ord.to_u8
+                break if fd > 9_u8
+                if scale > 0
+                  ns += fd.to_i32 * scale
+                  scale //= 10
+                end
+                frac_digits += 1
+                pos += 1
+              end
+              frac_ok = frac_digits > 0
+            end
+
+            if frac_ok && pos == len - 1 && (ptr[pos] == 'Z'.ord.to_u8 || ptr[pos] == 'z'.ord.to_u8)
+              max_day = case month
+                        when 4, 6, 9, 11 then 30
+                        when 2
+                          ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) ? 29 : 28
+                        else
+                          31
+                        end
+              if day <= max_day
+                # Howard Hinnant's civil-to-days algorithm (0001-01-01 epoch = -719162 days from 1970-01-01)
+                y = year - (month <= 2 ? 1 : 0)
+                era = y // 400
+                yoe = y - era * 400
+                doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) // 5 + day - 1
+                doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+                days_since_unix = era.to_i64 * 146097_i64 + doe.to_i64 - 719468_i64
+                secs = 62_135_596_800_i64 + days_since_unix * 86400_i64 + hour.to_i64 * 3600_i64 + minute.to_i64 * 60_i64 + second.to_i64
+                return Time.utc(seconds: secs, nanoseconds: ns)
+              end
+            end
+          end
+        end
+      end
+
+      Time.parse_rfc3339(String.new(Slice.new(ptr, len)))
+    rescue Time::Format::Error | ArgumentError
       nil
     end
 

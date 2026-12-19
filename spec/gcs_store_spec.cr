@@ -1025,4 +1025,64 @@ describe ObjectStore::GCSObjectStore do
       prev_creds ? (ENV["GOOGLE_APPLICATION_CREDENTIALS"] = prev_creds) : ENV.delete("GOOGLE_APPLICATION_CREDENTIALS")
     end
   end
+
+  it "parses GCS list JSON edge cases (escapes, numeric sizes, nested objects, timestamps, nulls)" do
+    json = <<-JSON
+      {
+        "kind": "storage#objects",
+        "nextPageToken": "tok-123",
+        "extra": {"nested": [true, false, null, -42.5e2, "ignored \\"quote\\""]},
+        "prefixes": ["pfx/dir\\/a/", "pfx/dir\\u002fb/"],
+        "items": [
+          {
+            "kind": "storage#object",
+            "name": "pfx/path\\/with \\"quotes\\" & \\u0041\\uD83D\\uDE00.parquet",
+            "size": "123456",
+            "etag": "CKj8/abc=",
+            "generation": "1700000000000001",
+            "updated": "2024-02-29T12:34:56.789Z",
+            "metadata": {"k": "v", "arr": [1, 2, 3]}
+          },
+          {
+            "name": "pfx/numeric.bin",
+            "size": 9876,
+            "etag": null,
+            "generation": 42,
+            "updated": "2026-12-19T08:00:00+02:00"
+          },
+          {
+            "name": "pfx/bad_ts.bin",
+            "size": null,
+            "updated": "not-a-timestamp"
+          }
+        ]
+      }
+      JSON
+
+    page = ObjectStore::GCSObjectStore.parse_list_json(json, strip_prefix: "pfx/")
+    page.next_page_token.should eq("tok-123")
+    page.prefixes.should eq(["dir/a/", "dir/b/"])
+    page.items.size.should eq(3)
+
+    page.items[0].path.should eq("path/with \"quotes\" & A\u{1F600}.parquet")
+    page.items[0].size.should eq(123456_i64)
+    page.items[0].e_tag.should eq("CKj8/abc=")
+    page.items[0].version.should eq("1700000000000001")
+    page.items[0].last_modified.should eq(Time.utc(2024, 2, 29, 12, 34, 56, nanosecond: 789_000_000))
+
+    page.items[1].path.should eq("numeric.bin")
+    page.items[1].size.should eq(9876_i64)
+    page.items[1].e_tag.should be_nil
+    page.items[1].version.should eq("42")
+    page.items[1].last_modified.not_nil!.to_utc.should eq(Time.utc(2026, 12, 19, 6, 0, 0))
+
+    page.items[2].path.should eq("bad_ts.bin")
+    page.items[2].size.should eq(0_i64)
+    page.items[2].last_modified.should be_nil
+
+    empty_page = ObjectStore::GCSObjectStore.parse_list_json(%({"kind":"storage#objects","items":null,"prefixes":null,"nextPageToken":null}))
+    empty_page.items.should be_empty
+    empty_page.prefixes.should be_empty
+    empty_page.next_page_token.should be_nil
+  end
 end
