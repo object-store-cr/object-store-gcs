@@ -1085,4 +1085,82 @@ describe ObjectStore::GCSObjectStore do
     empty_page.prefixes.should be_empty
     empty_page.next_page_token.should be_nil
   end
+
+  it "parses compact and pretty GCS JSON with arbitrary field order, UTF-8, escaped keys, timeCreated fallback, nested ignored fields, and malformed errors" do
+    # 1. Compact JSON with arbitrary key order, raw multibyte UTF-8, identical & distinct timestamps,
+    #    timeCreated fallback, nested customerEncryption/metadata with braces & escaped quotes
+    compact = %({"items":[{"updated":"2026-12-19T06:00:00.123456Z","customerEncryption":{"encryptionAlgorithm":"AES256","note":"{not [a] real \\"end\\"}"},"size":"4096","generation":"1001","etag":"E1","name":"pfx/日本語/part-0.parquet"},{"timeCreated":"2026-12-19T06:00:00.123456Z","name":"pfx/emoji-🚀.parquet","size":"0","etag":"E2","generation":"1002"},{"updated":"2026-12-19T07:30:15Z","timeCreated":"2025-01-01T00:00:00Z","name":"pfx/both-ts.parquet","size":"9999999999","etag":"E3","generation":"1003"},{"updated":"2026-12-19T08:00:00-05:30","name":"pfx/tz-offset.parquet","size":"1"}],"prefixes":["pfx/sub-1/","pfx/日本語/"],"nextPageToken":""})
+
+    page = ObjectStore::GCSObjectStore.parse_list_json(compact, strip_prefix: "pfx/")
+    page.next_page_token.should be_nil # empty string normalized to nil
+    page.prefixes.should eq(["sub-1/", "日本語/"])
+    page.prefixes[1].size.should eq(4) # UTF-8 char count exact!
+    page.items.size.should eq(4)
+
+    # Item 0: raw multibyte UTF-8 (verify both bytesize and char count)
+    page.items[0].path.should eq("日本語/part-0.parquet")
+    page.items[0].path.size.should eq(18)
+    page.items[0].size.should eq(4096_i64)
+    page.items[0].e_tag.should eq("E1")
+    page.items[0].version.should eq("1001")
+    page.items[0].last_modified.should eq(Time.utc(2026, 12, 19, 6, 0, 0, nanosecond: 123_456_000))
+
+    # Item 1: timeCreated fallback when updated is omitted + cache hit on identical timestamp
+    page.items[1].path.should eq("emoji-🚀.parquet")
+    page.items[1].path.size.should eq(15)
+    page.items[1].size.should eq(0_i64)
+    page.items[1].last_modified.should eq(Time.utc(2026, 12, 19, 6, 0, 0, nanosecond: 123_456_000))
+
+    # Item 2: updated takes precedence over timeCreated + cache miss on distinct timestamp
+    page.items[2].path.should eq("both-ts.parquet")
+    page.items[2].size.should eq(9_999_999_999_i64)
+    page.items[2].last_modified.should eq(Time.utc(2026, 12, 19, 7, 30, 15))
+
+    # Item 3: negative timezone offset fallback to Time.parse_rfc3339
+    page.items[3].path.should eq("tz-offset.parquet")
+    page.items[3].size.should eq(1_i64)
+    page.items[3].last_modified.not_nil!.to_utc.should eq(Time.utc(2026, 12, 19, 13, 30, 0))
+
+    # 2. Pretty-printed JSON with whitespace around ':' and escaped keys
+    pretty = <<-JSON
+      {
+        "it\\u0065ms" : [
+          {
+            "na\\u006de" : "dir/line1\\nline2\\t\\"q\\"\\\\end",
+            "si\\u007ae" : "512",
+            "et\\u0061g" : "W/\\"abc\\"",
+            "gen\\u0065ration" : "77",
+            "upd\\u0061ted" : "2026-12-19T06:00:00.5Z"
+          },
+          {}
+        ],
+        "nextPageToken" : "next-tok-2"
+      }
+      JSON
+
+    p2 = ObjectStore::GCSObjectStore.parse_list_json(pretty)
+    p2.next_page_token.should eq("next-tok-2")
+    p2.items.size.should eq(2)
+    p2.items[0].path.should eq("dir/line1\nline2\t\"q\"\\end")
+    p2.items[0].size.should eq(512_i64)
+    p2.items[0].e_tag.should eq("W/\"abc\"")
+    p2.items[0].version.should eq("77")
+    p2.items[0].last_modified.should eq(Time.utc(2026, 12, 19, 6, 0, 0, nanosecond: 500_000_000))
+    p2.items[1].path.should eq("")
+    p2.items[1].size.should eq(0_i64)
+
+    # 3. Empty object and empty items array
+    p3 = ObjectStore::GCSObjectStore.parse_list_json("{}")
+    p3.items.should be_empty
+    p3.prefixes.should be_empty
+    p3.next_page_token.should be_nil
+
+    p4 = ObjectStore::GCSObjectStore.parse_list_json(%({"items":[],"prefixes":[]}))
+    p4.items.should be_empty
+    p4.prefixes.should be_empty
+
+    # 4. Malformed JSON raises JSON::ParseException
+    expect_raises(JSON::ParseException) { ObjectStore::GCSObjectStore.parse_list_json(%q({"items":[{"name":"unterminated})) }
+    expect_raises(JSON::ParseException) { ObjectStore::GCSObjectStore.parse_list_json(%([1, 2, 3])) }
+  end
 end
