@@ -24,8 +24,8 @@ module ObjectStore
     getter? aborted : Bool = false
 
     @if_generation_match : String?
-    @buffer : IO::Memory
-    @buf_pos : Int32 = 0
+    @buffer : Bytes
+    @buf_len : Int32 = 0
     @mutex = Sync::Mutex.new
 
     def initialize(
@@ -36,7 +36,7 @@ module ObjectStore
       @if_generation_match : String? = nil,
     )
       raise ArgumentError.new("chunk_size must be positive, got #{@chunk_size}") if @chunk_size <= 0
-      @buffer = IO::Memory.new
+      @buffer = Bytes.new(@chunk_size)
     end
 
     def put_part(data : Bytes) : Nil
@@ -44,51 +44,48 @@ module ObjectStore
         raise IO::Error.new("GCSResumableUpload for #{@path.inspect} is already closed") if @closed
         return if data.empty?
 
-        # Flush any full chunks already buffered
-        while buffered_size >= @chunk_size
-          flush_intermediate_chunk(@chunk_size)
-        end
+        begin
+          offset = 0
+          remaining = data.size
 
-        offset = 0
-        remaining = data.size
-
-        if buffered_size > 0
-          rem_buf = buffered_size
-          if rem_buf + remaining >= @chunk_size
-            need = @chunk_size - rem_buf
-            chunk = Bytes.new(@chunk_size)
-            @buffer.to_slice[@buf_pos, rem_buf].copy_to(chunk[0, rem_buf])
-            data[offset, need].copy_to(chunk[rem_buf, need])
-            reset_buffer
-            send_intermediate_chunk(chunk)
-            offset += need
-            remaining -= need
-          else
-            compact_buffer if @buf_pos >= @chunk_size
-            @buffer.write(data[offset, remaining])
-            return
+          # If staging buffer is already full from a previous put_part, flush it now
+          # because strictly more data has arrived.
+          if @buf_len == @chunk_size
+            send_intermediate_chunk(@buffer)
+            @buf_len = 0
           end
-        end
 
-        while remaining >= @chunk_size
-          # Leave the final full chunk buffered until either more data arrives
-          # or `complete` is called, unless strictly more data remains.
-          if remaining == @chunk_size
-            @buffer.write(data[offset, remaining])
-            return
+          if @buf_len > 0
+            space = @chunk_size - @buf_len
+            take = Math.min(space, remaining)
+            data[offset, take].copy_to(@buffer[@buf_len, take])
+            @buf_len += take
+            offset += take
+            remaining -= take
+
+            # Only flush if more data follows; otherwise retain the full staging
+            # buffer so `complete` can send it directly as the final PUT.
+            if @buf_len == @chunk_size && remaining > 0
+              send_intermediate_chunk(@buffer)
+              @buf_len = 0
+            end
           end
-          send_intermediate_chunk(data[offset, @chunk_size])
-          offset += @chunk_size
-          remaining -= @chunk_size
-        end
 
-        if remaining > 0
-          @buffer.write(data[offset, remaining])
+          while remaining > @chunk_size
+            send_intermediate_chunk(data[offset, @chunk_size])
+            offset += @chunk_size
+            remaining -= @chunk_size
+          end
+
+          if remaining > 0
+            data[offset, remaining].copy_to(@buffer[0, remaining])
+            @buf_len = remaining
+          end
+        rescue ex
+          abort_locked_silently
+          raise ex
         end
       end
-    rescue ex
-      abort_silently
-      raise ex
     end
 
     def complete : Nil
@@ -96,11 +93,10 @@ module ObjectStore
         raise IO::Error.new("GCSResumableUpload for #{@path.inspect} is already closed") if @closed
         begin
           uri = ensure_session_uri
-          rem = buffered_size
-          if rem > 0
-            final_slice = @buffer.to_slice[@buf_pos, rem]
+          if @buf_len > 0
+            final_slice = @buffer[0, @buf_len]
             start_offset = @bytes_uploaded
-            total_size = @bytes_uploaded + rem.to_i64
+            total_size = @bytes_uploaded + @buf_len.to_i64
             @store.upload_resumable_chunk(
               uri,
               final_slice,
@@ -121,7 +117,7 @@ module ObjectStore
               final: true,
             )
           end
-          reset_buffer
+          @buf_len = 0
           @closed = true
         rescue ex
           abort_locked_silently
@@ -132,10 +128,10 @@ module ObjectStore
 
     def abort : Nil
       @mutex.synchronize do
-        return if @aborted
+        return if @aborted || @closed
         @aborted = true
         @closed = true
-        reset_buffer
+        @buf_len = 0
         if uri = @session_uri
           @store.abort_resumable_upload(uri)
         end
@@ -148,37 +144,6 @@ module ObjectStore
         content_type: @content_type,
         if_generation_match: @if_generation_match,
       )
-    end
-
-    private def buffered_size : Int32
-      @buffer.size - @buf_pos
-    end
-
-    private def reset_buffer : Nil
-      @buffer.clear
-      @buf_pos = 0
-    end
-
-    private def compact_buffer : Nil
-      return if @buf_pos == 0
-      rem = buffered_size
-      if rem <= 0
-        reset_buffer
-      else
-        rest = Bytes.new(rem)
-        @buffer.to_slice[@buf_pos, rem].copy_to(rest)
-        reset_buffer
-        @buffer.write(rest)
-      end
-    end
-
-    private def flush_intermediate_chunk(len : Int32) : Nil
-      slice = @buffer.to_slice[@buf_pos, len]
-      copy = Bytes.new(len)
-      slice.copy_to(copy)
-      @buf_pos += len
-      reset_buffer if @buf_pos >= @buffer.size
-      send_intermediate_chunk(copy)
     end
 
     private def send_intermediate_chunk(chunk : Bytes) : Nil
@@ -195,15 +160,11 @@ module ObjectStore
       @chunks_uploaded += 1
     end
 
-    private def abort_silently : Nil
-      @mutex.synchronize { abort_locked_silently }
-    end
-
     private def abort_locked_silently : Nil
       return if @aborted
       @aborted = true
       @closed = true
-      reset_buffer
+      @buf_len = 0
       if uri = @session_uri
         @store.abort_resumable_upload(uri) rescue nil
       end

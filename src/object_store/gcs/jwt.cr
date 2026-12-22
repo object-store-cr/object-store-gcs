@@ -38,52 +38,60 @@ module ObjectStore
         ptr
       end
 
-      @@fn_bio_new_mem_buf : Proc(Void*, LibC::Int, BIO)?
-      @@fn_pem_read_bio_private_key : Proc(BIO, Void**, Void*, Void*, EVP_PKEY)?
-      @@fn_pem_read_bio_pubkey : Proc(BIO, Void**, Void*, Void*, EVP_PKEY)?
-      @@fn_evp_pkey_free : Proc(EVP_PKEY, Void)?
-      @@fn_evp_digest_sign_init : Proc(EVP_MD_CTX, Void**, EVP_MD, Void*, EVP_PKEY, LibC::Int)?
-      @@fn_evp_digest_sign_final : Proc(EVP_MD_CTX, UInt8*, LibC::SizeT*, LibC::Int)?
-      @@fn_evp_digest_verify_init : Proc(EVP_MD_CTX, Void**, EVP_MD, Void*, EVP_PKEY, LibC::Int)?
-      @@fn_evp_digest_verify_final : Proc(EVP_MD_CTX, UInt8*, LibC::SizeT, LibC::Int)?
+      @@ptr_bio_new_mem_buf = Atomic(Void*).new(Pointer(Void).null)
+      @@ptr_pem_read_bio_private_key = Atomic(Void*).new(Pointer(Void).null)
+      @@ptr_pem_read_bio_pubkey = Atomic(Void*).new(Pointer(Void).null)
+      @@ptr_evp_pkey_free = Atomic(Void*).new(Pointer(Void).null)
+      @@ptr_evp_digest_sign_init = Atomic(Void*).new(Pointer(Void).null)
+      @@ptr_evp_digest_sign_final = Atomic(Void*).new(Pointer(Void).null)
+      @@ptr_evp_digest_verify_init = Atomic(Void*).new(Pointer(Void).null)
+      @@ptr_evp_digest_verify_final = Atomic(Void*).new(Pointer(Void).null)
+
+      private def self.resolve_cached(slot : Pointer(Atomic(Void*)), name : String) : Void*
+        ptr = slot.value.get(:acquire)
+        return ptr unless ptr.null?
+        resolved = resolve(name)
+        slot.value.set(resolved, :release)
+        resolved
+      end
 
       def self.bio_new_mem_buf(buf : Void*, len : LibC::Int) : BIO
-        fn = @@fn_bio_new_mem_buf ||= Proc(Void*, LibC::Int, BIO).new(resolve("BIO_new_mem_buf"), Pointer(Void).null)
+        fn = Proc(Void*, LibC::Int, BIO).new(resolve_cached(pointerof(@@ptr_bio_new_mem_buf), "BIO_new_mem_buf"), Pointer(Void).null)
         fn.call(buf, len)
       end
 
       def self.pem_read_bio_private_key(bp : BIO, x : Void**, cb : Void*, u : Void*) : EVP_PKEY
-        fn = @@fn_pem_read_bio_private_key ||= Proc(BIO, Void**, Void*, Void*, EVP_PKEY).new(resolve("PEM_read_bio_PrivateKey"), Pointer(Void).null)
+        fn = Proc(BIO, Void**, Void*, Void*, EVP_PKEY).new(resolve_cached(pointerof(@@ptr_pem_read_bio_private_key), "PEM_read_bio_PrivateKey"), Pointer(Void).null)
         fn.call(bp, x, cb, u)
       end
 
       def self.pem_read_bio_pubkey(bp : BIO, x : Void**, cb : Void*, u : Void*) : EVP_PKEY
-        fn = @@fn_pem_read_bio_pubkey ||= Proc(BIO, Void**, Void*, Void*, EVP_PKEY).new(resolve("PEM_read_bio_PUBKEY"), Pointer(Void).null)
+        fn = Proc(BIO, Void**, Void*, Void*, EVP_PKEY).new(resolve_cached(pointerof(@@ptr_pem_read_bio_pubkey), "PEM_read_bio_PUBKEY"), Pointer(Void).null)
         fn.call(bp, x, cb, u)
       end
 
       def self.evp_pkey_free(pkey : EVP_PKEY) : Void
-        fn = @@fn_evp_pkey_free ||= Proc(EVP_PKEY, Void).new(resolve("EVP_PKEY_free"), Pointer(Void).null)
+        fn = Proc(EVP_PKEY, Void).new(resolve_cached(pointerof(@@ptr_evp_pkey_free), "EVP_PKEY_free"), Pointer(Void).null)
         fn.call(pkey)
       end
 
       def self.evp_digest_sign_init(ctx : EVP_MD_CTX, pctx : Void**, type : EVP_MD, e : Void*, pkey : EVP_PKEY) : LibC::Int
-        fn = @@fn_evp_digest_sign_init ||= Proc(EVP_MD_CTX, Void**, EVP_MD, Void*, EVP_PKEY, LibC::Int).new(resolve("EVP_DigestSignInit"), Pointer(Void).null)
+        fn = Proc(EVP_MD_CTX, Void**, EVP_MD, Void*, EVP_PKEY, LibC::Int).new(resolve_cached(pointerof(@@ptr_evp_digest_sign_init), "EVP_DigestSignInit"), Pointer(Void).null)
         fn.call(ctx, pctx, type, e, pkey)
       end
 
       def self.evp_digest_sign_final(ctx : EVP_MD_CTX, sigret : UInt8*, siglen : LibC::SizeT*) : LibC::Int
-        fn = @@fn_evp_digest_sign_final ||= Proc(EVP_MD_CTX, UInt8*, LibC::SizeT*, LibC::Int).new(resolve("EVP_DigestSignFinal"), Pointer(Void).null)
+        fn = Proc(EVP_MD_CTX, UInt8*, LibC::SizeT*, LibC::Int).new(resolve_cached(pointerof(@@ptr_evp_digest_sign_final), "EVP_DigestSignFinal"), Pointer(Void).null)
         fn.call(ctx, sigret, siglen)
       end
 
       def self.evp_digest_verify_init(ctx : EVP_MD_CTX, pctx : Void**, type : EVP_MD, e : Void*, pkey : EVP_PKEY) : LibC::Int
-        fn = @@fn_evp_digest_verify_init ||= Proc(EVP_MD_CTX, Void**, EVP_MD, Void*, EVP_PKEY, LibC::Int).new(resolve("EVP_DigestVerifyInit"), Pointer(Void).null)
+        fn = Proc(EVP_MD_CTX, Void**, EVP_MD, Void*, EVP_PKEY, LibC::Int).new(resolve_cached(pointerof(@@ptr_evp_digest_verify_init), "EVP_DigestVerifyInit"), Pointer(Void).null)
         fn.call(ctx, pctx, type, e, pkey)
       end
 
       def self.evp_digest_verify_final(ctx : EVP_MD_CTX, sig : UInt8*, siglen : LibC::SizeT) : LibC::Int
-        fn = @@fn_evp_digest_verify_final ||= Proc(EVP_MD_CTX, UInt8*, LibC::SizeT, LibC::Int).new(resolve("EVP_DigestVerifyFinal"), Pointer(Void).null)
+        fn = Proc(EVP_MD_CTX, UInt8*, LibC::SizeT, LibC::Int).new(resolve_cached(pointerof(@@ptr_evp_digest_verify_final), "EVP_DigestVerifyFinal"), Pointer(Void).null)
         fn.call(ctx, sig, siglen)
       end
     end
@@ -139,6 +147,8 @@ module ObjectStore
       begin
         pkey = CryptoSymbols.pem_read_bio_pubkey(bio, Pointer(Void*).null, Pointer(Void).null, Pointer(Void).null)
         if pkey.null?
+          while LibCrypto.err_get_error != 0
+          end
           LibCrypto.BIO_free(bio)
           bio = CryptoSymbols.bio_new_mem_buf(pem_bytes.to_unsafe.as(Void*), pem_bytes.size)
           raise Error.new("GCSJwt: failed to allocate OpenSSL BIO") if bio.null?
@@ -211,7 +221,10 @@ module ObjectStore
     private def self.last_openssl_error : String
       code = LibCrypto.err_get_error
       return "unknown OpenSSL error" if code == 0
-      ptr = LibCrypto.err_error_string(code, Pointer(LibCrypto::Char).null)
+      while LibCrypto.err_get_error != 0
+      end
+      buf = uninitialized StaticArray(LibC::Char, 256)
+      ptr = LibCrypto.err_error_string(code, buf.to_unsafe)
       ptr.null? ? "OpenSSL error #{code}" : String.new(ptr)
     end
   end

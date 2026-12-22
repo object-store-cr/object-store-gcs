@@ -2,6 +2,7 @@ require "./spec_helper"
 require "http/server"
 require "json"
 require "base64"
+require "sync"
 
 private TEST_RSA_PRIVATE_KEY_PEM = <<-PEM
 -----BEGIN PRIVATE KEY-----
@@ -76,12 +77,13 @@ private class MockGCSServer
   property list_page_size : Int32 = 1000
   property fail_next_statuses : Array(Int32) = [] of Int32
   property multistep_rewrite : Bool = false
+  property partial_resumable_max_bytes : Int32? = nil
   getter request_count : Int32 = 0
   getter aborted_sessions : Array(String) = [] of String
   getter last_auth_header : String? = nil
 
   @server : HTTP::Server
-  @mutex = Mutex.new
+  @mutex = Sync::Mutex.new
   @objects = Hash(String, MockGCSObject).new
   @sessions = Hash(String, MockResumableSession).new
   @next_gen : Int64 = 100_i64
@@ -310,16 +312,21 @@ private class MockGCSServer
           return
         end
 
-        sess.buffer.write(body) unless body.empty?
-        sess.chunks_received += 1
-
         if m = content_range.match(/\Abytes (?:(\d+)-(\d+)|\*)\/(\d+|\*)\z/)
           total_str = m[3]
           if total_str == "*"
+            if (max_b = @partial_resumable_max_bytes) && body.size > max_b
+              sess.buffer.write(body[0, max_b])
+            else
+              sess.buffer.write(body) unless body.empty?
+            end
+            sess.chunks_received += 1
             resp.status_code = 308
             resp.headers["Range"] = "bytes=0-#{sess.buffer.size - 1}" if sess.buffer.size > 0
             return
           else
+            sess.buffer.write(body) unless body.empty?
+            sess.chunks_received += 1
             # Final chunk
             expected_total = total_str.to_i64
             if sess.buffer.size.to_i64 != expected_total
@@ -1162,5 +1169,148 @@ describe ObjectStore::GCSObjectStore do
     # 4. Malformed JSON raises JSON::ParseException
     expect_raises(JSON::ParseException) { ObjectStore::GCSObjectStore.parse_list_json(%q({"items":[{"name":"unterminated})) }
     expect_raises(JSON::ParseException) { ObjectStore::GCSObjectStore.parse_list_json(%([1, 2, 3])) }
+    expect_raises(JSON::ParseException) { ObjectStore::GCSObjectStore.parse_list_json(%q({"items":[{"name":"bad\uD800"}]})) }
+    expect_raises(JSON::ParseException) { ObjectStore::GCSObjectStore.parse_list_json(%q({"items":[{"name":"bad\uDC00"}]})) }
+
+    # 5. Compact JSON with key starting with unicode escape (e.g. "\u006eame")
+    esc_key_page = ObjectStore::GCSObjectStore.parse_list_json(%q({"items":[{"\u006eame":"escaped-key.txt","size":"7"}]}))
+    esc_key_page.items.size.should eq(1)
+    esc_key_page.items[0].path.should eq("escaped-key.txt")
+    esc_key_page.items[0].size.should eq(7_i64)
+  end
+
+  it "does not lose data on rename with leading slash (rename('a/b', '/a/b'))" do
+    server = MockGCSServer.new
+    store = ObjectStore::GCSObjectStore.new(
+      bucket: "rename-bucket",
+      endpoint: server.endpoint,
+      credentials_provider: ObjectStore::AnonymousGCSCredentialsProvider.new,
+    )
+
+    begin
+      store.put("a/b", "precious-data".to_slice)
+      store.rename("a/b", "/a/b")
+      store.exists?("a/b").should be_true
+      String.new(store.get("a/b")).should eq("precious-data")
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "handles 308 partial Range commits in resumable uploads by uploading the remaining tail" do
+    server = MockGCSServer.new
+    server.partial_resumable_max_bytes = 12
+    store = ObjectStore::GCSObjectStore.new(
+      bucket: "partial-range-bucket",
+      endpoint: server.endpoint,
+      credentials_provider: ObjectStore::AnonymousGCSCredentialsProvider.new,
+      multipart_threshold: 32_i64,
+      multipart_chunk_size: 32_i64,
+    )
+
+    begin
+      payload = Bytes.new(80) { |i| ((i * 7 + 3) & 0xff).to_u8 }
+      store.put_multipart("multi/partial.bin") do |up|
+        up.put_part(payload)
+      end
+      store.get("multi/partial.bin").should eq(payload)
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "raises IO::Error on put_part after complete without sending DELETE abort" do
+    server = MockGCSServer.new
+    store = ObjectStore::GCSObjectStore.new(
+      bucket: "lifecycle-bucket",
+      endpoint: server.endpoint,
+      credentials_provider: ObjectStore::AnonymousGCSCredentialsProvider.new,
+      multipart_chunk_size: 32_i64,
+    )
+
+    begin
+      up = store.put_multipart("multi/completed.bin").as(ObjectStore::GCSResumableUpload)
+      up.put_part(Bytes.new(64, 0x55_u8))
+      up.complete
+      up.chunks_uploaded.should eq(2) # exact multiple: no extra empty-body PUT
+
+      expect_raises(IO::Error, /already closed/) do
+        up.put_part("late".to_slice)
+      end
+      server.aborted_sessions.should be_empty
+      store.get("multi/completed.bin").should eq(Bytes.new(64, 0x55_u8))
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "reuses keep-alive connections on 404 NotFoundError responses" do
+    server = MockGCSServer.new
+    store = ObjectStore::GCSObjectStore.new(
+      bucket: "keepalive-404-bucket",
+      endpoint: server.endpoint,
+      credentials_provider: ObjectStore::AnonymousGCSCredentialsProvider.new,
+    )
+
+    begin
+      store.put("seed.txt", "ok".to_slice)
+      created_after_seed = store.connection_pool.created_count
+
+      expect_raises(ObjectStore::NotFoundError) { store.get("missing-1.txt") }
+      expect_raises(ObjectStore::NotFoundError) { store.head("missing-2.txt") }
+      expect_raises(ObjectStore::NotFoundError) { store.get("missing-3.txt") }
+
+      store.connection_pool.created_count.should eq(created_after_seed)
+      String.new(store.get("seed.txt")).should eq("ok")
+      store.connection_pool.created_count.should eq(created_after_seed)
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "invalidates credentials and retries once on HTTP 401" do
+    server = MockGCSServer.new(expected_auth: "Bearer fresh-token")
+    tokens = ["stale-token", "fresh-token"]
+    provider = ObjectStore::RotatingTestCredentialsProvider.new(tokens)
+    store = ObjectStore::GCSObjectStore.new(
+      bucket: "auth-401-bucket",
+      endpoint: server.endpoint,
+      credentials_provider: provider,
+    )
+
+    begin
+      store.put("secret.txt", "classified".to_slice)
+      String.new(store.get("secret.txt")).should eq("classified")
+      provider.refresh_count.should eq(2_i64)
+      server.last_auth_header.should eq("Bearer fresh-token")
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "raises IO::Error when checking out from a closed GCSConnectionPool" do
+    pool = ObjectStore::GCSConnectionPool.new(host: "127.0.0.1", port: 80)
+    pool.close
+    expect_raises(IO::Error, /closed/) do
+      pool.checkout
+    end
+  end
+end
+
+class ObjectStore::RotatingTestCredentialsProvider < ObjectStore::RefreshingGCSCredentialsProvider
+  def initialize(@tokens : Array(String))
+    super(refresh_buffer: 1.minute)
+    @idx = Atomic(Int32).new(0)
+  end
+
+  protected def fetch_token : ObjectStore::GCSAccessToken
+    i = @idx.add(1)
+    tok = @tokens[Math.min(i, @tokens.size - 1)]
+    ObjectStore::GCSAccessToken.new(tok, "Bearer", Time.utc + 1.hour)
   end
 end

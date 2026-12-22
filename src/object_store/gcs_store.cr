@@ -107,7 +107,7 @@ module ObjectStore
       if bucket.nil? || bucket.empty?
         raise ArgumentError.new("GCSObjectStore.from_uri requires a bucket name in #{uri.inspect}")
       end
-      prefix = parsed.path.strip('/')
+      prefix = URI.decode(parsed.path).strip('/')
       new(
         bucket: bucket,
         prefix: prefix,
@@ -457,14 +457,16 @@ module ObjectStore
                 end
               else
                 # Unknown compact field (e.g. "kind", "contentType", "md5Hash", etc.)
-                knext = swar_skip_str(ptr, pos &+ 1, len)
-                if knext > 0 && knext < len && ptr[knext] == ':'.ord.to_u8
-                  vpos = knext &+ 1
-                  if vpos < len && ptr[vpos] == '"'.ord.to_u8
-                    vnext = swar_skip_str(ptr, vpos &+ 1, len)
-                    if vnext > 0
-                      pos = vnext
-                      handled = true
+                if ptr[pos &+ 1] != '\\'.ord.to_u8
+                  knext = swar_skip_str(ptr, pos &+ 1, len)
+                  if knext > 0 && knext < len && ptr[knext] == ':'.ord.to_u8
+                    vpos = knext &+ 1
+                    if vpos < len && ptr[vpos] == '"'.ord.to_u8
+                      vnext = swar_skip_str(ptr, vpos &+ 1, len)
+                      if vnext > 0
+                        pos = vnext
+                        handled = true
+                      end
                     end
                   end
                 end
@@ -979,12 +981,20 @@ module ObjectStore
                 parse_error("Invalid unicode escape", i) if i + 4 >= end_pos
                 cp = parse_hex4(ptr + i + 1)
                 i += 4
-                if cp >= 0xD800 && cp <= 0xDBFF && i + 6 < end_pos && ptr[i + 1] == '\\'.ord.to_u8 && ptr[i + 2] == 'u'.ord.to_u8
-                  low = parse_hex4(ptr + i + 3)
-                  if low >= 0xDC00 && low <= 0xDFFF
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
-                    i += 6
+                if cp >= 0xD800 && cp <= 0xDBFF
+                  if i + 6 < end_pos && ptr[i + 1] == '\\'.ord.to_u8 && ptr[i + 2] == 'u'.ord.to_u8
+                    low = parse_hex4(ptr + i + 3)
+                    if low >= 0xDC00 && low <= 0xDFFF
+                      cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+                      i += 6
+                    else
+                      parse_error("Invalid UTF-16 surrogate pair in GCS JSON", i)
+                    end
+                  else
+                    parse_error("Unpaired high UTF-16 surrogate in GCS JSON", i)
                   end
+                elsif cp >= 0xDC00 && cp <= 0xDFFF
+                  parse_error("Unpaired low UTF-16 surrogate in GCS JSON", i)
                 end
                 io << cp.unsafe_chr
               else
@@ -1573,7 +1583,7 @@ module ObjectStore
     end
 
     def rename(from : String, to : String) : Nil
-      if from == to
+      if full_key(from) == full_key(to)
         head_size(from)
         return
       end
@@ -1619,8 +1629,11 @@ module ObjectStore
 
       resp_body = execute_authed("POST", resource, headers: headers, body: data) do |resp|
         body = read_body_string(resp)
-        if (if_generation_match || if_match) && (resp.status_code == 412 || resp.status_code == 409 || resp.status_code == 404)
+        if (if_generation_match || if_match) && (resp.status_code == 412 || resp.status_code == 409)
           raise PreconditionFailedError.new("GCSObjectStore PUT #{path.inspect} precondition failed (#{resp.status_code}): #{body}")
+        end
+        if resp.status_code == 404
+          raise NotFoundError.new("GCSObjectStore PUT #{path.inspect} failed (404): #{body}")
         end
         unless resp.success?
           raise Error.new("GCSObjectStore PUT #{path.inspect} failed (#{resp.status_code}): #{body}")
@@ -1677,32 +1690,89 @@ module ObjectStore
       content_type : String = "application/octet-stream",
       final : Bool = false,
     ) : Nil
-      headers = HTTP::Headers.new
-      headers["Content-Type"] = content_type
       if chunk.empty?
+        headers = HTTP::Headers.new
+        headers["Content-Type"] = content_type
         total_str = total_size ? total_size.to_s : "*"
         headers["Content-Range"] = "bytes */#{total_str}"
-      else
-        end_byte = start_offset + chunk.size.to_i64 - 1_i64
-        total_str = total_size ? total_size.to_s : "*"
-        headers["Content-Range"] = "bytes #{start_offset}-#{end_byte}/#{total_str}"
+
+        execute_session_uri("PUT", session_uri, headers: headers, body: chunk) do |resp|
+          status = resp.status_code
+          if status == 308 && !final
+            drain_response_body_quietly(resp)
+            nil
+          elsif (200..299).includes?(status)
+            drain_response_body_quietly(resp)
+            nil
+          elsif status == 412 || status == 409
+            body = read_body_string(resp)
+            raise PreconditionFailedError.new("GCSObjectStore ResumableUpload chunk precondition failed (#{status}): #{body}")
+          else
+            body = read_body_string(resp)
+            raise Error.new("GCSObjectStore ResumableUpload chunk failed (#{status}): #{body}")
+          end
+        end
+        return
       end
 
-      execute_session_uri("PUT", session_uri, headers: headers, body: chunk) do |resp|
-        status = resp.status_code
-        if status == 308 && !final
-          drain_response_body_quietly(resp)
-          nil
-        elsif (200..299).includes?(status)
-          drain_response_body_quietly(resp)
-          nil
-        elsif status == 412 || status == 409
-          body = read_body_string(resp)
-          raise PreconditionFailedError.new("GCSObjectStore ResumableUpload chunk precondition failed (#{status}): #{body}")
-        else
-          body = read_body_string(resp)
-          raise Error.new("GCSObjectStore ResumableUpload chunk failed (#{status}): #{body}")
+      chunk_end = start_offset + chunk.size.to_i64 - 1_i64
+      cur_offset = start_offset
+      rel_pos = 0
+      total_str = total_size ? total_size.to_s : "*"
+
+      loop do
+        slice = rel_pos == 0 ? chunk : chunk[rel_pos, chunk.size - rel_pos]
+        end_byte = cur_offset + slice.size.to_i64 - 1_i64
+
+        headers = HTTP::Headers.new
+        headers["Content-Type"] = content_type
+        headers["Content-Range"] = "bytes #{cur_offset}-#{end_byte}/#{total_str}"
+
+        next_offset = execute_session_uri("PUT", session_uri, headers: headers, body: slice) do |resp|
+          status = resp.status_code
+          if (200..299).includes?(status)
+            drain_response_body_quietly(resp)
+            nil
+          elsif status == 308
+            range_hdr = resp.headers["Range"]?
+            drain_response_body_quietly(resp)
+            committed_end = parse_resumable_range_end(range_hdr)
+            if committed_end.nil?
+              if final
+                raise Error.new("GCSObjectStore ResumableUpload final chunk returned 308 without Range header")
+              end
+              nil
+            elsif committed_end >= chunk_end
+              if final
+                raise Error.new("GCSObjectStore ResumableUpload final chunk returned 308 despite committing all bytes")
+              end
+              nil
+            elsif committed_end < cur_offset
+              raise Error.new("GCSObjectStore ResumableUpload made no progress (Range ended at #{committed_end}, expected >= #{cur_offset})")
+            else
+              committed_end + 1_i64
+            end
+          elsif status == 412 || status == 409
+            body = read_body_string(resp)
+            raise PreconditionFailedError.new("GCSObjectStore ResumableUpload chunk precondition failed (#{status}): #{body}")
+          else
+            body = read_body_string(resp)
+            raise Error.new("GCSObjectStore ResumableUpload chunk failed (#{status}): #{body}")
+          end
         end
+
+        return unless next_offset
+        rel_pos = (next_offset - start_offset).to_i32
+        cur_offset = next_offset
+      end
+    end
+
+    private def parse_resumable_range_end(header : String?) : Int64?
+      return nil unless header
+      if m = header.strip.match(/\Abytes=0-(\d+)\z/)
+        m[1].to_i64?
+      else
+        nil
       end
     end
 
@@ -1770,7 +1840,9 @@ module ObjectStore
         done = parsed["done"]?.try(&.as_bool?)
         break if done.nil? || done
         rewrite_token = parsed["rewriteToken"]?.try(&.as_s?)
-        break unless rewrite_token && !rewrite_token.empty?
+        if rewrite_token.nil? || rewrite_token.empty?
+          raise Error.new("GCSObjectStore rewrite #{from.inspect} -> #{to.inspect} returned done=false without rewriteToken")
+        end
       end
     end
 
@@ -1808,7 +1880,7 @@ module ObjectStore
     private def execute_session_uri(
       method : String,
       session_uri : String,
-      headers : HTTP::Headers = HTTP::Headers.new,
+      headers : HTTP::Headers? = nil,
       body : Bytes? = nil,
       &block : HTTP::Client::Response -> T
     ) : T forall T
@@ -1833,21 +1905,22 @@ module ObjectStore
     private def execute_direct(
       uri : URI,
       method : String,
-      headers : HTTP::Headers = HTTP::Headers.new,
+      headers : HTTP::Headers? = nil,
       body : Bytes? = nil,
       &block : HTTP::Client::Response -> T
     ) : T forall T
       host = uri.host.not_nil!
       scheme = uri.scheme || "https"
-      tls : Bool | OpenSSL::SSL::Context::Client = scheme == "https" ? @tls_param : false
+      tls : Bool | OpenSSL::SSL::Context::Client = scheme == "https" ? (@tls_param || true) : false
       default_port = scheme == "https" ? 443 : 80
       port = uri.port
       host_hdr = (port && port != default_port) ? "#{host}:#{port}" : host
       resource = uri.request_target
 
       attempt = 0
+      auth_retried = false
       loop do
-        req_headers = headers.dup
+        req_headers = headers ? headers.dup : HTTP::Headers.new
         req_headers["Host"] = host_hdr
         apply_auth_header(req_headers)
         req_body = if b = body
@@ -1865,13 +1938,19 @@ module ObjectStore
         client.compress = false
 
         should_retry = false
+        should_retry_auth = false
         retry_after : Time::Span? = nil
         user_error : Exception? = nil
 
         begin
           result = client.exec(request) do |resp|
             begin
-              if attempt < @max_retries && retriable_status?(resp.status_code)
+              if resp.status_code == 401 && !auth_retried
+                drain_response_body_quietly(resp)
+                auth_retried = true
+                should_retry_auth = true
+                nil
+              elsif attempt < @max_retries && retryable_status?(resp.status_code)
                 retry_after = parse_retry_after(resp.headers["Retry-After"]?)
                 drain_response_body_quietly(resp)
                 should_retry = true
@@ -1889,6 +1968,11 @@ module ObjectStore
 
           if err = user_error
             raise err
+          end
+
+          if should_retry_auth
+            @credentials_provider.invalidate
+            next
           end
 
           if should_retry
@@ -1920,14 +2004,15 @@ module ObjectStore
     private def execute_authed(
       method : String,
       resource : String,
-      headers : HTTP::Headers = HTTP::Headers.new,
+      headers : HTTP::Headers? = nil,
       body : Bytes? = nil,
       &block : HTTP::Client::Response -> T
     ) : T forall T
       attempt = 0
+      auth_retried = false
 
       loop do
-        req_headers = headers.dup
+        req_headers = headers ? headers.dup : HTTP::Headers.new
         req_headers["Host"] = @host_header
         apply_auth_header(req_headers)
         req_body = if b = body
@@ -1943,24 +2028,36 @@ module ObjectStore
         reusable = false
         retry_after : Time::Span? = nil
         should_retry = false
+        should_retry_auth = false
         handled_client = false
         user_error : Exception? = nil
 
         begin
           result = client.exec(request) do |resp|
             begin
-              if attempt < @max_retries && retriable_status?(resp.status_code)
+              if resp.status_code == 401 && !auth_retried
+                drained = HttpTransport.drain_body_quietly(resp)
+                auth_retried = true
+                should_retry_auth = true
+                reusable = resp.keep_alive? && drained
+                nil
+              elsif attempt < @max_retries && retryable_status?(resp.status_code)
                 retry_after = parse_retry_after(resp.headers["Retry-After"]?)
-                drained = drain_response_body_quietly(resp)
+                drained = HttpTransport.drain_body_quietly(resp)
                 should_retry = true
                 reusable = resp.keep_alive? && drained && resp.status_code < 500
                 nil
               else
                 val = yield resp
-                drained = drain_response_body_quietly(resp)
+                drained = HttpTransport.drain_body_quietly(resp)
                 reusable = resp.keep_alive? && drained
                 val
               end
+            rescue ex : ObjectStore::Error
+              user_error = ex
+              drained = HttpTransport.drain_body_quietly(resp)
+              reusable = resp.keep_alive? && drained
+              nil
             rescue ex : Exception
               user_error = ex
               reusable = false
@@ -1969,7 +2066,7 @@ module ObjectStore
           end
 
           handled_client = true
-          if reusable && user_error.nil?
+          if reusable
             @connection_pool.checkin(client)
           else
             @connection_pool.discard(client)
@@ -1977,6 +2074,11 @@ module ObjectStore
 
           if err = user_error
             raise err
+          end
+
+          if should_retry_auth
+            @credentials_provider.invalidate
+            next
           end
 
           if should_retry
@@ -2006,53 +2108,33 @@ module ObjectStore
     end
 
     private def read_body_string(resp : HTTP::Client::Response) : String
-      if io = resp.body_io?
-        io.gets_to_end
-      else
-        ""
-      end
+      HttpTransport.read_body_string(resp)
     end
 
     private def read_body_bytes(resp : HTTP::Client::Response) : Bytes
-      if io = resp.body_io?
-        io.getb_to_end
-      else
-        Bytes.empty
-      end
+      HttpTransport.read_body_bytes(resp)
     end
 
     private def drain_response_body_quietly(resp : HTTP::Client::Response) : Bool
-      if io = resp.body_io?
-        io.skip_to_end
-      end
-      true
-    rescue
-      false
+      HttpTransport.drain_body_quietly(resp)
     end
 
-    private def retriable_status?(status_code : Int32) : Bool
-      RETRIABLE_STATUS_CODES.includes?(status_code)
+    private def retryable_status?(status_code : Int32) : Bool
+      HttpTransport.retryable_status?(status_code)
     end
 
     private def parse_retry_after(header : String?) : Time::Span?
-      return nil unless header
-      if secs = header.strip.to_i64?
-        secs > 0 ? secs.seconds : nil
-      else
-        nil
-      end
+      HttpTransport.parse_retry_after(header, max_backoff_ms: DEFAULT_MAX_BACKOFF_MS)
     end
 
     private def sleep_backoff(attempt : Int32, retry_after : Time::Span?) : Nil
-      if ra = retry_after
-        sleep(ra)
-        return
-      end
-      return if @base_backoff_ms <= 0
-      exp_ms = @base_backoff_ms.to_i64 * (1_i64 << Math.min(attempt, 10))
-      capped_ms = Math.min(exp_ms, DEFAULT_MAX_BACKOFF_MS)
-      jittered_ms = (capped_ms * 0.5 + Random.rand * capped_ms * 0.5).to_i64
-      sleep(jittered_ms.milliseconds) if jittered_ms > 0
+      return if retry_after.nil? && @base_backoff_ms <= 0
+      HttpTransport.sleep_backoff(
+        attempt,
+        base_backoff_ms: @base_backoff_ms.to_i64,
+        max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+        retry_after: retry_after,
+      )
     end
   end
 

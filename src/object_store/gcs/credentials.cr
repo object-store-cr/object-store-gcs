@@ -44,6 +44,9 @@ module ObjectStore
     def authorization_header : String?
       access_token.authorization_header
     end
+
+    def invalidate : Nil
+    end
   end
 
   # Static OAuth2 Bearer token provider with optional expiry.
@@ -91,34 +94,78 @@ module ObjectStore
     include GCSCredentialsProvider
 
     getter refresh_buffer : Time::Span
-    getter refresh_count : Int64 = 0_i64
 
     @lock = Sync::RWLock.new
+    @refresh_mutex = Sync::Mutex.new
+    @refreshing = Atomic(Bool).new(false)
+    @refresh_count = Atomic(Int64).new(0_i64)
     @cached : GCSAccessToken?
 
     def initialize(@refresh_buffer : Time::Span = 5.minutes)
     end
 
+    def refresh_count : Int64
+      @refresh_count.get
+    end
+
     def access_token : GCSAccessToken
-      @lock.read do
-        if cached = @cached
-          return cached unless cached.expired?(buffer: @refresh_buffer)
+      cached = @lock.read { @cached }
+      if cached && !cached.expired?(buffer: @refresh_buffer)
+        return cached
+      end
+
+      # If the cached token is still valid (only within proactive refresh_buffer),
+      # perform single-flight refresh without holding @lock across network I/O and
+      # let concurrent readers continue using the valid token.
+      if cached && !cached.expired?(buffer: 0.seconds)
+        if @refreshing.compare_and_set(false, true).last
+          begin
+            return refresh_single_flight
+          ensure
+            @refreshing.set(false)
+          end
+        else
+          return cached
         end
       end
 
-      @lock.write do
-        if cached = @cached
-          return cached unless cached.expired?(buffer: @refresh_buffer)
+      # Token is missing or hard-expired: serialize on @refresh_mutex without
+      # holding @lock across blocking network I/O.
+      @refresh_mutex.synchronize do
+        @refreshing.set(true)
+        begin
+          refresh_locked
+        ensure
+          @refreshing.set(false)
         end
-        fresh = fetch_token
-        @cached = fresh
-        @refresh_count += 1_i64
-        fresh
       end
     end
 
     def invalidate : Nil
       @lock.write { @cached = nil }
+    end
+
+    private def refresh_single_flight : GCSAccessToken
+      @refresh_mutex.synchronize { refresh_locked }
+    end
+
+    private def refresh_locked : GCSAccessToken
+      current = @lock.read { @cached }
+      if current && !current.expired?(buffer: @refresh_buffer)
+        return current
+      end
+
+      begin
+        fresh = fetch_token
+        @lock.write { @cached = fresh }
+        @refresh_count.add(1_i64)
+        fresh
+      rescue ex
+        if current && !current.expired?(buffer: 0.seconds)
+          return current
+        end
+        raise ex
+      end
     end
 
     protected abstract def fetch_token : GCSAccessToken
@@ -169,13 +216,13 @@ module ObjectStore
       tls_context : OpenSSL::SSL::Context::Client? = nil,
     ) : self
       parsed = JSON.parse(json_str)
-      email = parsed["client_email"]?.try(&.as_s)
-      key = parsed["private_key"]?.try(&.as_s)
+      email = parsed["client_email"]?.try(&.as_s?)
+      key = parsed["private_key"]?.try(&.as_s?)
       if email.nil? || email.empty? || key.nil? || key.empty?
         raise Error.new("Service Account JSON must contain non-empty 'client_email' and 'private_key'")
       end
-      uri = token_uri || parsed["token_uri"]?.try(&.as_s) || DEFAULT_TOKEN_URI
-      kid = parsed["private_key_id"]?.try(&.as_s)
+      uri = token_uri || parsed["token_uri"]?.try(&.as_s?) || DEFAULT_TOKEN_URI
+      kid = parsed["private_key_id"]?.try(&.as_s?)
       new(
         client_email: email,
         private_key: key,
@@ -252,11 +299,11 @@ module ObjectStore
         end
 
         parsed = JSON.parse(resp.body)
-        tok = parsed["access_token"]?.try(&.as_s)
+        tok = parsed["access_token"]?.try(&.as_s?)
         if tok.nil? || tok.empty?
           raise Error.new("GCS Service Account OAuth2 response missing access_token")
         end
-        token_type = parsed["token_type"]?.try(&.as_s) || "Bearer"
+        token_type = parsed["token_type"]?.try(&.as_s?) || "Bearer"
         expires_in = parsed["expires_in"]?.try(&.as_i64?)
         expires_at = expires_in ? (now + expires_in.seconds) : nil
 
@@ -328,11 +375,11 @@ module ObjectStore
         end
 
         parsed = JSON.parse(resp.body)
-        tok = parsed["access_token"]?.try(&.as_s)
+        tok = parsed["access_token"]?.try(&.as_s?)
         if tok.nil? || tok.empty?
           raise Error.new("GCE Metadata Server response missing access_token")
         end
-        token_type = parsed["token_type"]?.try(&.as_s) || "Bearer"
+        token_type = parsed["token_type"]?.try(&.as_s?) || "Bearer"
         expires_in = parsed["expires_in"]?.try(&.as_i64?)
         expires_at = expires_in ? (now + expires_in.seconds) : nil
 
@@ -401,6 +448,10 @@ module ObjectStore
         end
       end
       raise Error.new("No GCS credentials available from provider chain (#{errors.join("; ")})")
+    end
+
+    def invalidate : Nil
+      @providers.each(&.invalidate)
     end
   end
 end
