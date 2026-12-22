@@ -1,3 +1,4 @@
+require "sync"
 require "object-store"
 
 module ObjectStore
@@ -25,7 +26,7 @@ module ObjectStore
     @if_generation_match : String?
     @buffer : IO::Memory
     @buf_pos : Int32 = 0
-    @mutex = Mutex.new
+    @mutex = Sync::Mutex.new
 
     def initialize(
       @store : GCSObjectStore,

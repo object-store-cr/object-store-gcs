@@ -1,6 +1,6 @@
 # object-store-gcs
 
-Standalone, pure-Crystal Google Cloud Storage (GCS) `ObjectStore` driver built on [`object-store`](https://github.com/querious-cr/object-store) with zero external runtime dependencies beyond OpenSSL.
+Standalone, pure-Crystal Google Cloud Storage (GCS) `ObjectStore` driver built on [`object-store`](https://github.com/object-store-cr/object-store) with zero external runtime dependencies beyond OpenSSL.
 
 ## Features
 
@@ -27,7 +27,7 @@ Add this to your application's `shard.yml`:
 ```yaml
 dependencies:
   object-store-gcs:
-    github: querious-cr/object-store-gcs
+    github: object-store-cr/object-store-gcs
     branch: main
 ```
 

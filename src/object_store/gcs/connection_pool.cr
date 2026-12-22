@@ -1,5 +1,6 @@
 require "http/client"
 require "openssl"
+require "sync"
 
 module ObjectStore
   # Thread-safe pool of reusable `HTTP::Client` connections for `GCSObjectStore`.
@@ -23,7 +24,7 @@ module ObjectStore
     getter created_count : Int64 = 0_i64
 
     @tls : Bool | OpenSSL::SSL::Context::Client
-    @mutex = Mutex.new
+    @mutex = Sync::Mutex.new
     @idle = Array(HTTP::Client).new
     @permits : Channel(Nil)
     @active_count = Atomic(Int64).new(0_i64)
