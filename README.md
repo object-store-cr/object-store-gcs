@@ -30,7 +30,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   object-store-gcs:
     github: object-store-cr/object-store-gcs
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`.
