@@ -4,22 +4,33 @@ require "openssl"
 require "object-store"
 
 module ObjectStore
-  # Pure-OpenSSL RSA-SHA256 (RS256) JWT signing and verification helpers for
+  # Pure-OpenSSL RSA-SHA256 (`RS256`) JWT signing and verification helpers for
   # Google Cloud Service Account OAuth2 JWT Bearer assertions.
   #
   # Resolves OpenSSL EVP/PEM symbols dynamically via `dlsym(RTLD_DEFAULT, ...)`
   # so it works across OpenSSL 1.1/3.x/4.x and never collides with third-party
   # `LibCrypto` C-symbol redeclarations (e.g. `openssl_ext`) regardless of
   # require order.
+  #
+  # ```
+  # assertion = ObjectStore::GCSJwt.build_service_account_assertion(
+  #   client_email: "svc@my-project.iam.gserviceaccount.com",
+  #   private_key_pem: pem_key,
+  #   token_uri: "https://oauth2.googleapis.com/token",
+  # )
+  # ```
   module GCSJwt
+    # Default OAuth2 scope granting full read/write access to GCS objects.
     DEFAULT_SCOPE = "https://www.googleapis.com/auth/devstorage.read_write"
 
+    # :nodoc:
     private module CryptoSymbols
       alias EVP_PKEY = Void*
       alias EVP_MD = LibCrypto::EVP_MD
       alias EVP_MD_CTX = LibCrypto::EVP_MD_CTX
       alias BIO = LibCrypto::Bio*
 
+      # :nodoc:
       {% if flag?(:linux) %}
         @[Link("dl")]
       {% end %}
@@ -97,6 +108,13 @@ module ObjectStore
     end
 
     # Signs `data` with the PEM-encoded RSA private key using SHA-256 (`RS256`).
+    #
+    # Returns the raw binary signature bytes. Raises `ObjectStore::Error` if
+    # `private_key_pem` cannot be parsed or an OpenSSL EVP signing operation fails.
+    #
+    # ```
+    # sig = ObjectStore::GCSJwt.sign_rs256(private_key_pem, "header.claims".to_slice)
+    # ```
     def self.sign_rs256(private_key_pem : String, data : Bytes) : Bytes
       pem_bytes = private_key_pem.to_slice
       bio = CryptoSymbols.bio_new_mem_buf(pem_bytes.to_unsafe.as(Void*), pem_bytes.size)
@@ -135,8 +153,16 @@ module ObjectStore
       end
     end
 
-    # Verifies an RS256 signature against `data` using a PEM-encoded public or
+    # Verifies an `RS256` signature against `data` using a PEM-encoded public or
     # private RSA key.
+    #
+    # Returns `true` when `signature` is valid for `data`, or `false` otherwise.
+    # Raises `ObjectStore::Error` if `key_pem` cannot be parsed as a PEM key.
+    #
+    # ```
+    # sig = ObjectStore::GCSJwt.sign_rs256(private_key_pem, "payload".to_slice)
+    # valid = ObjectStore::GCSJwt.verify_rs256(public_key_pem, "payload".to_slice, sig)
+    # ```
     def self.verify_rs256(key_pem : String, data : Bytes, signature : Bytes) : Bool
       pem_bytes = key_pem.to_slice
       bio = CryptoSymbols.bio_new_mem_buf(pem_bytes.to_unsafe.as(Void*), pem_bytes.size)
@@ -176,7 +202,30 @@ module ObjectStore
       end
     end
 
-    # Builds and RS256-signs a Google OAuth2 Service Account JWT assertion.
+    # Builds and `RS256`-signs a Google OAuth2 Service Account JWT assertion
+    # (`header.claims.signature` using URL-safe Base64 without padding).
+    #
+    # Populates the standard JWT header (`alg`, `typ`, and optional `kid` when
+    # `private_key_id` is non-empty) and Google OAuth2 claim set (`iss`,
+    # `scope`, `aud`, `iat`, `exp`).
+    #
+    # - `client_email`: Service account email address (`iss` claim).
+    # - `private_key_pem`: PEM-encoded RSA private key used to sign the token.
+    # - `token_uri`: OAuth2 token endpoint URL (`aud` claim).
+    # - `scope`: Space-delimited OAuth2 scope(s) (defaults to `DEFAULT_SCOPE`).
+    # - `now`: Timestamp used for `iat` (defaults to `Time.utc`).
+    # - `ttl_seconds`: Assertion lifetime in seconds added to `iat` for `exp`
+    #   (defaults to `3600_i64`).
+    # - `private_key_id`: Optional key ID (`kid` header).
+    #
+    # ```
+    # jwt = ObjectStore::GCSJwt.build_service_account_assertion(
+    #   client_email: "svc@my-project.iam.gserviceaccount.com",
+    #   private_key_pem: pem_key,
+    #   token_uri: "https://oauth2.googleapis.com/token",
+    #   private_key_id: "key-123",
+    # )
+    # ```
     def self.build_service_account_assertion(
       client_email : String,
       private_key_pem : String,

@@ -8,11 +8,26 @@ require "./jwt"
 
 module ObjectStore
   # Immutable OAuth2 access token snapshot with optional expiration.
+  #
+  # ```
+  # token = ObjectStore::GCSAccessToken.new(
+  #   access_token: "ya29.example-token",
+  #   expires_at: Time.utc + 1.hour,
+  # )
+  # token.authorization_header # => "Bearer ya29.example-token"
+  # token.expired?             # => false
+  # ```
   struct GCSAccessToken
+    # Raw OAuth2 access token string (empty for anonymous tokens).
     getter access_token : String
+
+    # OAuth2 token scheme prefix (typically `"Bearer"`).
     getter token_type : String
+
+    # Optional UTC expiration timestamp, or `nil` if the token does not expire.
     getter expires_at : Time?
 
+    # Creates a new `GCSAccessToken` snapshot.
     def initialize(
       @access_token : String,
       @token_type : String = "Bearer",
@@ -21,7 +36,7 @@ module ObjectStore
     end
 
     # Returns `true` if the token has an expiration timestamp and is within
-    # `buffer` of expiring (or already expired).
+    # `buffer` of expiring (or already expired) relative to `now`.
     def expired?(buffer : Time::Span = 60.seconds, now : Time = Time.utc) : Bool
       if exp = @expires_at
         now + buffer >= exp
@@ -30,7 +45,8 @@ module ObjectStore
       end
     end
 
-    # Returns `"<token_type> <access_token>"` or `nil` for anonymous tokens.
+    # Returns `"<token_type> <access_token>"` suitable for an HTTP
+    # `Authorization` header, or `nil` for anonymous tokens.
     def authorization_header : String?
       return nil if @access_token.empty?
       "#{@token_type} #{@access_token}"
@@ -38,21 +54,51 @@ module ObjectStore
   end
 
   # Interface for pluggable GCS OAuth2 credential providers.
+  #
+  # Built-in implementations include `ServiceAccountGCSCredentialsProvider`,
+  # `MetadataServerGCSCredentialsProvider`, `StaticGCSCredentialsProvider`,
+  # `AnonymousGCSCredentialsProvider`, and `GCSCredentialsProviderChain`.
+  #
+  # ```
+  # class EnvTokenProvider
+  #   include ObjectStore::GCSCredentialsProvider
+  #
+  #   def access_token : ObjectStore::GCSAccessToken
+  #     ObjectStore::GCSAccessToken.new(ENV["MY_GCS_TOKEN"])
+  #   end
+  # end
+  # ```
   module GCSCredentialsProvider
+    # Returns a valid `GCSAccessToken`, refreshing it if necessary.
     abstract def access_token : GCSAccessToken
 
+    # Returns the formatted HTTP `Authorization` header value, or `nil` for
+    # unauthenticated requests.
     def authorization_header : String?
       access_token.authorization_header
     end
 
+    # Clears any cached token so the next `access_token` call fetches fresh
+    # credentials. Called automatically by `GCSObjectStore` after a `401`
+    # response.
     def invalidate : Nil
     end
   end
 
   # Static OAuth2 Bearer token provider with optional expiry.
+  #
+  # ```
+  # creds = ObjectStore::StaticGCSCredentialsProvider.new(
+  #   access_token: "ya29.example-token",
+  #   expires_at: Time.utc + 1.hour,
+  # )
+  # store = ObjectStore::GCS.new(bucket: "my-bucket", credentials_provider: creds)
+  # ```
   class StaticGCSCredentialsProvider
     include GCSCredentialsProvider
 
+    # Creates a static provider from a raw `access_token`, optional
+    # `expires_at`, and `token_type` (default `"Bearer"`).
     def initialize(
       access_token : String,
       expires_at : Time? = nil,
@@ -65,34 +111,63 @@ module ObjectStore
       )
     end
 
+    # Creates a static provider wrapping an existing `GCSAccessToken`.
     def initialize(@token : GCSAccessToken)
     end
 
+    # Returns the fixed `GCSAccessToken`.
     def access_token : GCSAccessToken
       @token
     end
   end
 
-  # Anonymous credential provider for public buckets and emulators (e.g. `fake-gcs-server`).
+  # Anonymous credential provider that omits the `Authorization` header.
+  #
+  # Suitable for public GCS buckets and local emulators such as
+  # `fake-gcs-server`.
+  #
+  # ```
+  # store = ObjectStore::GCS.new(
+  #   bucket: "public-dataset",
+  #   credentials_provider: ObjectStore::AnonymousGCSCredentialsProvider.new,
+  # )
+  # ```
   class AnonymousGCSCredentialsProvider
     include GCSCredentialsProvider
 
+    # Shared empty token instance returned by `#access_token`.
     EMPTY_TOKEN = GCSAccessToken.new("", "")
 
+    # Returns `EMPTY_TOKEN`.
     def access_token : GCSAccessToken
       EMPTY_TOKEN
     end
 
+    # Always returns `nil` so no `Authorization` header is sent.
     def authorization_header : String?
       nil
     end
   end
 
   # Thread-safe caching base class that proactively refreshes OAuth2 tokens
-  # before they expire.
+  # before they expire using single-flight concurrency control.
+  #
+  # Subclasses implement `#fetch_token` to obtain a fresh `GCSAccessToken`.
+  # When a cached token enters the `refresh_buffer` window (but is not yet
+  # hard-expired), a single fiber performs the refresh while concurrent callers
+  # continue using the still-valid cached token without blocking on network I/O.
+  #
+  # ```
+  # class CustomTokenProvider < ObjectStore::RefreshingGCSCredentialsProvider
+  #   protected def fetch_token : ObjectStore::GCSAccessToken
+  #     ObjectStore::GCSAccessToken.new("fresh-token", expires_at: Time.utc + 1.hour)
+  #   end
+  # end
+  # ```
   abstract class RefreshingGCSCredentialsProvider
     include GCSCredentialsProvider
 
+    # Lead time before token expiration at which proactive refresh begins.
     getter refresh_buffer : Time::Span
 
     @lock = Sync::RWLock.new
@@ -101,13 +176,19 @@ module ObjectStore
     @refresh_count = Atomic(Int64).new(0_i64)
     @cached : GCSAccessToken?
 
+    # Creates a refreshing provider that starts refreshing tokens
+    # `refresh_buffer` before expiration (default `5.minutes`).
     def initialize(@refresh_buffer : Time::Span = 5.minutes)
     end
 
+    # Returns the total number of successful token fetches performed by this
+    # provider.
     def refresh_count : Int64
       @refresh_count.get
     end
 
+    # Returns the cached `GCSAccessToken`, transparently refreshing it when
+    # absent, expired, or within `refresh_buffer` of expiring.
     def access_token : GCSAccessToken
       cached = @lock.read { @cached }
       if cached && !cached.expired?(buffer: @refresh_buffer)
@@ -141,6 +222,8 @@ module ObjectStore
       end
     end
 
+    # Evicts the currently cached token so the next `#access_token` call forces
+    # a refresh.
     def invalidate : Nil
       @lock.write { @cached = nil }
     end
@@ -168,30 +251,58 @@ module ObjectStore
       end
     end
 
+    # Fetches a new `GCSAccessToken` from the underlying token source.
     protected abstract def fetch_token : GCSAccessToken
   end
 
   # GCP Service Account JSON OAuth2 JWT Bearer credentials provider.
   #
   # Parses `client_email`, `private_key`, and `token_uri` from a GCP service
-  # account JSON key file, creates an RS256-signed JWT assertion via OpenSSL
-  # `EVP_PKEY`, and exchanges it at `token_uri` using
+  # account JSON key file or string, creates an RS256-signed JWT assertion via
+  # OpenSSL `EVP_PKEY` (`GCSJwt`), and exchanges it at `token_uri` using
   # `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` with thread-safe
   # caching and proactive refresh.
+  #
+  # ```
+  # # From a JSON key file on disk
+  # creds = ObjectStore::ServiceAccountGCSCredentialsProvider.from_file("/etc/gcp/sa.json")
+  #
+  # # Or from an in-memory JSON string
+  # creds = ObjectStore::ServiceAccountGCSCredentialsProvider.from_json(ENV["GCP_SA_JSON"])
+  #
+  # store = ObjectStore::GCS.new(bucket: "analytics-lake", credentials_provider: creds)
+  # ```
   class ServiceAccountGCSCredentialsProvider < RefreshingGCSCredentialsProvider
+    # Default Google OAuth2 token exchange endpoint.
     DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
-    DEFAULT_SCOPE     = GCSJwt::DEFAULT_SCOPE
-    GRANT_TYPE        = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 
+    # Default OAuth2 scope (`https://www.googleapis.com/auth/devstorage.read_write`).
+    DEFAULT_SCOPE = GCSJwt::DEFAULT_SCOPE
+
+    # OAuth2 JWT Bearer grant type identifier (RFC 7523).
+    GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+    # Service account email address (`client_email`).
     getter client_email : String
+
+    # OAuth2 token exchange URI (`token_uri`).
     getter token_uri : String
+
+    # OAuth2 scope(s) requested during token exchange.
     getter scope : String
+
+    # Optional private key identifier (`private_key_id`) included as JWT `kid`.
     getter private_key_id : String?
+
+    # Connect/read/write timeout applied to token exchange HTTP requests.
     getter timeout : Time::Span
 
     @private_key : String
     @tls_context : OpenSSL::SSL::Context::Client?
 
+    # Creates a service account credentials provider from explicit parameters.
+    #
+    # Raises `ArgumentError` if `client_email` or `private_key` is empty.
     def initialize(
       @client_email : String,
       @private_key : String,
@@ -207,6 +318,22 @@ module ObjectStore
       raise ArgumentError.new("ServiceAccountGCSCredentialsProvider requires non-empty private_key") if @private_key.empty?
     end
 
+    # Parses a GCP service account JSON string and returns a configured
+    # `ServiceAccountGCSCredentialsProvider`.
+    #
+    # Extracts `client_email`, `private_key`, optional `private_key_id`, and
+    # optional `token_uri` (overridable via the `token_uri` parameter; falls
+    # back to `DEFAULT_TOKEN_URI`).
+    #
+    # Raises `ObjectStore::Error` if `client_email` or `private_key` is missing
+    # or empty.
+    #
+    # ```
+    # creds = ObjectStore::ServiceAccountGCSCredentialsProvider.from_json(
+    #   ENV["GCP_SERVICE_ACCOUNT_JSON"],
+    #   refresh_buffer: 5.minutes,
+    # )
+    # ```
     def self.from_json(
       json_str : String,
       scope : String = DEFAULT_SCOPE,
@@ -235,6 +362,14 @@ module ObjectStore
       )
     end
 
+    # Reads a GCP service account JSON key file from `path` and returns a
+    # configured `ServiceAccountGCSCredentialsProvider`.
+    #
+    # ```
+    # creds = ObjectStore::ServiceAccountGCSCredentialsProvider.from_file(
+    #   "/etc/gcp/service-account.json",
+    # )
+    # ```
     def self.from_file(
       path : String,
       scope : String = DEFAULT_SCOPE,
@@ -253,6 +388,7 @@ module ObjectStore
       )
     end
 
+    # Builds a signed `RS256` JWT assertion for this service account.
     def build_assertion(now : Time = Time.utc, ttl_seconds : Int64 = 3600_i64) : String
       GCSJwt.build_service_account_assertion(
         client_email: @client_email,
@@ -265,6 +401,8 @@ module ObjectStore
       )
     end
 
+    # Exchanges a signed JWT assertion at `token_uri` for an OAuth2 access
+    # token. Raises `ObjectStore::Error` on non-2xx or malformed responses.
     protected def fetch_token : GCSAccessToken
       now = Time.utc
       assertion = build_assertion(now: now)
@@ -322,16 +460,36 @@ module ObjectStore
   #
   # Fetches OAuth2 tokens via:
   # `GET /computeMetadata/v1/instance/service-accounts/<service_account>/token`
-  # with required header `Metadata-Flavor: Google`.
+  # with the required `Metadata-Flavor: Google` header, caching and proactively
+  # refreshing tokens before expiration.
+  #
+  # ```
+  # creds = ObjectStore::MetadataServerGCSCredentialsProvider.new(
+  #   service_account: "default",
+  #   scopes: "https://www.googleapis.com/auth/devstorage.read_write",
+  # )
+  # store = ObjectStore::GCS.new(bucket: "analytics-lake", credentials_provider: creds)
+  # ```
   class MetadataServerGCSCredentialsProvider < RefreshingGCSCredentialsProvider
-    DEFAULT_ENDPOINT        = "http://metadata.google.internal"
+    # Default GCE / GKE metadata server base URL.
+    DEFAULT_ENDPOINT = "http://metadata.google.internal"
+
+    # Default metadata service account alias (`"default"`).
     DEFAULT_SERVICE_ACCOUNT = "default"
 
+    # Metadata server base URL.
     getter endpoint : String
+
+    # Service account email or `"default"` alias queried on the metadata server.
     getter service_account : String
+
+    # Optional comma-separated scopes query parameter.
     getter scopes : String?
+
+    # Connect/read/write timeout applied to metadata HTTP requests.
     getter timeout : Time::Span
 
+    # Creates a metadata server credentials provider.
     def initialize(
       @endpoint : String = DEFAULT_ENDPOINT,
       @service_account : String = DEFAULT_SERVICE_ACCOUNT,
@@ -342,6 +500,8 @@ module ObjectStore
       super(refresh_buffer)
     end
 
+    # Queries the metadata server token endpoint and returns a fresh
+    # `GCSAccessToken`. Raises `ObjectStore::Error` on failure.
     protected def fetch_token : GCSAccessToken
       now = Time.utc
       uri = URI.parse(@endpoint)
@@ -394,20 +554,33 @@ module ObjectStore
     end
   end
 
-  # Tries multiple `GCSCredentialsProvider`s in order until one succeeds.
+  # Composite credential provider that tries multiple `GCSCredentialsProvider`s
+  # in order until one succeeds.
+  #
+  # ```
+  # chain = ObjectStore::GCSCredentialsProviderChain.default
+  # store = ObjectStore::GCS.new(bucket: "analytics-lake", credentials_provider: chain)
+  # ```
   class GCSCredentialsProviderChain
     include GCSCredentialsProvider
 
+    # Ordered list of providers attempted by `#access_token`.
     getter providers : Array(GCSCredentialsProvider)
 
+    # Creates a chain from an explicit ordered array of providers.
     def initialize(@providers : Array(GCSCredentialsProvider))
     end
 
     # Builds the default GCP credential discovery chain:
+    #
     # 1. `GCS_ACCESS_TOKEN` env var -> `StaticGCSCredentialsProvider`
-    # 2. `GOOGLE_APPLICATION_CREDENTIALS` env var -> `ServiceAccountGCSCredentialsProvider`
+    # 2. `GOOGLE_APPLICATION_CREDENTIALS` env var (if the file exists) -> `ServiceAccountGCSCredentialsProvider.from_file`
     # 3. `GCS_EMULATOR_HOST` / `STORAGE_EMULATOR_HOST` -> `AnonymousGCSCredentialsProvider`
     # 4. GCE / GKE Workload Identity -> `MetadataServerGCSCredentialsProvider`
+    #
+    # ```
+    # creds = ObjectStore::GCSCredentialsProviderChain.default
+    # ```
     def self.default(
       emulator_host : String? = ENV["GCS_EMULATOR_HOST"]? || ENV["STORAGE_EMULATOR_HOST"]?,
       metadata_endpoint : String = MetadataServerGCSCredentialsProvider::DEFAULT_ENDPOINT,
@@ -438,6 +611,9 @@ module ObjectStore
       new(chain)
     end
 
+    # Returns the `GCSAccessToken` from the first provider in `#providers` that
+    # succeeds. Raises `ObjectStore::Error` aggregating all provider errors if
+    # every provider fails.
     def access_token : GCSAccessToken
       errors = [] of String
       @providers.each do |provider|
@@ -450,6 +626,7 @@ module ObjectStore
       raise Error.new("No GCS credentials available from provider chain (#{errors.join("; ")})")
     end
 
+    # Calls `#invalidate` on every provider in `#providers`.
     def invalidate : Nil
       @providers.each(&.invalidate)
     end

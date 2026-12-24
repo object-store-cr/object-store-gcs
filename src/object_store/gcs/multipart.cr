@@ -4,23 +4,58 @@ require "object-store"
 module ObjectStore
   # Streaming GCS Resumable Upload implementing `ObjectStore::MultipartUpload`.
   #
-  # Initiates a resumable upload session via `POST .../o?uploadType=resumable`,
-  # streams fixed-size chunks with `Content-Range: bytes start-end/*`, finalizes
-  # with `Content-Range: bytes start-end/total` (or `bytes */total`), and sends
-  # `DELETE <session_uri>` on abort or error.
+  # Lazily initiates a resumable upload session via
+  # `POST /upload/storage/v1/b/{bucket}/o?uploadType=resumable`, buffers data
+  # into `chunk_size` slices (default 8 MiB, a multiple of GCS's 256 KiB upload
+  # quantum), uploads intermediate chunks with `Content-Range: bytes start-end/*`,
+  # finalizes on `#complete` with `Content-Range: bytes start-end/total` (or
+  # `bytes */total` for empty objects), and sends `DELETE <session_uri>` on
+  # `#abort` or upload failure.
+  #
+  # Instances are typically obtained via `GCSObjectStore#put_multipart`.
+  #
+  # ```
+  # upload = store.put_multipart("exports/events.parquet")
+  # begin
+  #   upload.put_part(chunk1)
+  #   upload.put_part(chunk2)
+  #   upload.complete
+  # rescue ex
+  #   upload.abort
+  #   raise ex
+  # end
+  # ```
   class GCSResumableUpload
     include MultipartUpload
 
+    # Default upload chunk size (8 MiB, a multiple of GCS's 256 KiB quantum).
     DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024 # 8 MiB (multiple of GCS 256 KiB quantum)
 
+    # Owning `GCSObjectStore` instance.
     getter store : GCSObjectStore
+
+    # Relative object path within `#store`.
     getter path : String
+
+    # Fixed intermediate chunk size in bytes.
     getter chunk_size : Int32
+
+    # MIME content type sent when initiating and uploading chunks.
     getter content_type : String
+
+    # Resumable upload session URI returned by GCS, or `nil` until initiated.
     getter session_uri : String?
+
+    # Total number of bytes committed to GCS so far.
     getter bytes_uploaded : Int64 = 0_i64
+
+    # Total number of HTTP chunk PUT requests completed so far.
     getter chunks_uploaded : Int32 = 0
+
+    # Returns `true` after the upload has been completed or aborted.
     getter? closed : Bool = false
+
+    # Returns `true` if the upload was aborted.
     getter? aborted : Bool = false
 
     @if_generation_match : String?
@@ -28,6 +63,9 @@ module ObjectStore
     @buf_len : Int32 = 0
     @mutex = Sync::Mutex.new
 
+    # Creates a new `GCSResumableUpload` for `path` in `store`.
+    #
+    # Raises `ArgumentError` if `chunk_size` is not positive.
     def initialize(
       @store : GCSObjectStore,
       @path : String,
@@ -39,6 +77,11 @@ module ObjectStore
       @buffer = Bytes.new(@chunk_size)
     end
 
+    # Appends `data` to the resumable upload, flushing full `chunk_size`
+    # intermediate chunks to GCS as needed.
+    #
+    # Thread-safe. Automatically aborts the session and re-raises if an upload
+    # error occurs. Raises `IO::Error` if the upload is already closed.
     def put_part(data : Bytes) : Nil
       @mutex.synchronize do
         raise IO::Error.new("GCSResumableUpload for #{@path.inspect} is already closed") if @closed
@@ -88,6 +131,11 @@ module ObjectStore
       end
     end
 
+    # Flushes any remaining buffered bytes as the final `Content-Range` chunk
+    # and commits the object in GCS.
+    #
+    # Raises `IO::Error` if the upload is already closed. Automatically aborts
+    # the session and re-raises on failure.
     def complete : Nil
       @mutex.synchronize do
         raise IO::Error.new("GCSResumableUpload for #{@path.inspect} is already closed") if @closed
@@ -126,6 +174,9 @@ module ObjectStore
       end
     end
 
+    # Cancels the resumable upload session via `DELETE <session_uri>` if one
+    # was initiated, and marks the upload as aborted and closed. Safe to call
+    # more than once.
     def abort : Nil
       @mutex.synchronize do
         return if @aborted || @closed
@@ -171,12 +222,27 @@ module ObjectStore
     end
   end
 
-  # Streaming write-only `IO` for `GCSObjectStore#open_write` that uses a
-  # single-shot media upload for small payloads and transparently spills to a
-  # `GCSResumableUpload` once `single_put_threshold` is reached.
+  # Streaming write-only `IO` used by `GCSObjectStore#open_write`.
+  #
+  # Buffers small payloads in memory and commits them with a single-shot media
+  # upload on `#close`, or transparently spills to a streaming
+  # `GCSResumableUpload` as soon as the written size reaches
+  # `single_put_threshold`.
+  #
+  # ```
+  # store.open_write("logs/2026-01-01.ndjson") do |io|
+  #   io << %({"event":"started"}\n)
+  #   io << %({"event":"finished"}\n)
+  # end
+  # ```
   class GCSWriteIO < IO
+    # Total number of bytes written to this `IO` so far.
     getter bytes_written : Int64 = 0_i64
+
+    # Returns `true` after `#close` or `#abort` has been called.
     getter? closed : Bool = false
+
+    # Returns `true` if `#abort` was called or an error triggered an abort.
     getter? aborted : Bool = false
 
     @store : GCSObjectStore
@@ -187,6 +253,7 @@ module ObjectStore
     @buffer : IO::Memory
     @upload : GCSResumableUpload? = nil
 
+    # Creates a new `GCSWriteIO` targeting `path` in `store`.
     def initialize(
       @store : GCSObjectStore,
       @path : String,
@@ -197,10 +264,14 @@ module ObjectStore
       @buffer = IO::Memory.new
     end
 
+    # Always raises `IO::Error` because `GCSWriteIO` is write-only.
     def read(slice : Bytes) : Int32
       raise IO::Error.new("GCSWriteIO is write-only")
     end
 
+    # Writes `slice` to the in-memory buffer or active `GCSResumableUpload`,
+    # spilling to resumable upload automatically once `single_put_threshold` is
+    # reached.
     def write(slice : Bytes) : Nil
       check_open
       return if slice.empty?
@@ -229,6 +300,9 @@ module ObjectStore
       raise ex
     end
 
+    # Finalizes the object in GCS (either via single-shot media upload or by
+    # completing the underlying `GCSResumableUpload`) and marks this `IO`
+    # closed. Safe to call more than once.
     def close : Nil
       return if @closed
       begin
@@ -245,6 +319,8 @@ module ObjectStore
       end
     end
 
+    # Discards buffered data, aborts any active `GCSResumableUpload`, and marks
+    # this `IO` closed. Safe to call more than once.
     def abort : Nil
       return if @aborted
       @aborted = true

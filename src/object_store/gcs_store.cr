@@ -12,43 +12,91 @@ require "./gcs/multipart"
 
 module ObjectStore
   # Standalone, pure-Crystal Google Cloud Storage (GCS) JSON API `ObjectStore`
-  # implementation with:
+  # implementation (also available via the short alias `ObjectStore::GCS`).
+  #
+  # ### Features
   # - Pluggable OAuth2 authentication (`ServiceAccountGCSCredentialsProvider`,
   #   `MetadataServerGCSCredentialsProvider`, `StaticGCSCredentialsProvider`,
   #   `AnonymousGCSCredentialsProvider`, `GCSCredentialsProviderChain`)
-  # - Streaming `RangeReadIO` for `open_read` / `open_read_io`
-  # - Atomic conditional reads (`get_opts` 304/412) and writes (`put_if_absent`,
-  #   `put_opts` with `ifGenerationMatch=0` / `ifGenerationMatch` / `If-Match`)
-  # - Paginated `list` and `list_with_delimiter` via GCS JSON Objects API
-  # - Native server-side rewrite `copy` / `copy_if_not_exists` and `rename`
+  # - Streaming `RangeReadIO` for `#open_read` / `#open_read_io`
+  # - Atomic conditional reads (`#get_opts` 304/412) and writes (`#put_if_absent`,
+  #   `#put_opts` with `ifGenerationMatch=0`, `ifGenerationMatch`, or `If-Match`)
+  # - Paginated `#list` and `#list_with_delimiter` via the GCS JSON Objects API
+  # - Native server-side rewrite `#copy` / `#copy_if_not_exists` and `#rename`
   # - Streaming resumable uploads (`uploadType=resumable`, `Content-Range`,
-  #   `DELETE` abort on failure) via `put_multipart` and `open_write`
-  # - Pooled keep-alive `HTTP::Client` connections with timeouts & exponential
-  #   backoff + jitter retries on 408/429/5xx and transient network errors
+  #   `DELETE` abort on failure) via `#put_multipart` and `#open_write`
+  # - Pooled keep-alive `HTTP::Client` connections with timeouts, automatic
+  #   `401` token refresh, and exponential backoff + jitter retries on
+  #   408/429/5xx and transient network/TLS errors
+  # - Automatic local emulator support via `GCS_EMULATOR_HOST` or
+  #   `STORAGE_EMULATOR_HOST`
+  #
+  # ```
+  # require "object-store-gcs"
+  #
+  # store = ObjectStore::GCS.from_uri("gs://analytics-lake/warehouse")
+  # begin
+  #   store.put("demo/hello.txt", "hello from object-store-gcs".to_slice)
+  #   puts String.new(store.get("demo/hello.txt"))
+  # ensure
+  #   store.close
+  # end
+  # ```
   class GCSObjectStore
     include ObjectStore
 
-    DEFAULT_ENDPOINT               = "https://storage.googleapis.com"
-    DEFAULT_CONNECT_TIMEOUT        = 10.seconds
-    DEFAULT_READ_TIMEOUT           = 60.seconds
-    DEFAULT_WRITE_TIMEOUT          = 60.seconds
-    DEFAULT_MAX_POOL_SIZE          =         32
-    DEFAULT_MAX_ACTIVE_CONNECTIONS =         64
-    DEFAULT_MAX_RETRIES            =          4
-    DEFAULT_BASE_BACKOFF_MS        =        100
-    DEFAULT_MAX_BACKOFF_MS         = 30_000_i64
-    DEFAULT_MULTIPART_THRESHOLD    = 16_i64 * 1024 * 1024 # 16 MiB
-    DEFAULT_MULTIPART_CHUNK_SIZE   = 8_i64 * 1024 * 1024  # 8 MiB
-    DEFAULT_DELETE_CONCURRENCY     = 16
+    # Default Google Cloud Storage JSON API endpoint.
+    DEFAULT_ENDPOINT = "https://storage.googleapis.com"
 
+    # Default TCP/TLS connection timeout (`10.seconds`).
+    DEFAULT_CONNECT_TIMEOUT = 10.seconds
+
+    # Default HTTP response read timeout (`60.seconds`).
+    DEFAULT_READ_TIMEOUT = 60.seconds
+
+    # Default HTTP request write timeout (`60.seconds`).
+    DEFAULT_WRITE_TIMEOUT = 60.seconds
+
+    # Default maximum idle keep-alive connections held in `connection_pool`.
+    DEFAULT_MAX_POOL_SIZE = 32
+
+    # Default maximum concurrent active HTTP connections.
+    DEFAULT_MAX_ACTIVE_CONNECTIONS = 64
+
+    # Default maximum retry attempts for transient HTTP and network failures.
+    DEFAULT_MAX_RETRIES = 4
+
+    # Default base exponential backoff delay in milliseconds.
+    DEFAULT_BASE_BACKOFF_MS = 100
+
+    # Upper bound on retry backoff delay in milliseconds (`30_000_i64`).
+    DEFAULT_MAX_BACKOFF_MS = 30_000_i64
+
+    # Default payload threshold (`16 MiB`) at which uploads switch from
+    # single-shot media upload to resumable upload.
+    DEFAULT_MULTIPART_THRESHOLD = 16_i64 * 1024 * 1024 # 16 MiB
+
+    # Default resumable upload chunk size (`8 MiB`, a multiple of GCS's 256 KiB quantum).
+    DEFAULT_MULTIPART_CHUNK_SIZE = 8_i64 * 1024 * 1024 # 8 MiB
+
+    # Default maximum concurrent fibers used by `#delete_many`.
+    DEFAULT_DELETE_CONCURRENCY = 16
+
+    # HTTP status codes retried with exponential backoff + jitter.
     RETRIABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
     # Parsed page from a GCS JSON `objects.list` response.
     struct ListPage
+      # Object metadata entries returned in this page.
       getter items : Array(ObjectMeta)
+
+      # Common directory prefixes returned when listing with a delimiter.
       getter prefixes : Array(String)
+
+      # Opaque pagination token for fetching the next page, or `nil` on the final page.
       getter next_page_token : String?
 
+      # Creates a new `ListPage`.
       def initialize(
         @items : Array(ObjectMeta),
         @prefixes : Array(String),
@@ -57,17 +105,40 @@ module ObjectStore
       end
     end
 
+    # Target GCS bucket name.
     getter bucket : String
+
+    # Normalized key prefix (without leading or trailing `/`) applied to all object paths.
     getter prefix : String
+
+    # Resolved GCS JSON API base endpoint URL.
     getter endpoint : String
+
+    # Credential provider supplying OAuth2 `Authorization` headers.
     getter credentials_provider : GCSCredentialsProvider
+
+    # Keep-alive HTTP connection pool used for GCS API calls.
     getter connection_pool : GCSConnectionPool
+
+    # Maximum retry attempts on transient errors.
     getter max_retries : Int32
+
+    # Base exponential backoff delay in milliseconds.
     getter base_backoff_ms : Int32
+
+    # Byte threshold at which uploads switch from single media upload to resumable upload.
     getter multipart_threshold : Int64
+
+    # Chunk size in bytes for resumable uploads.
     getter multipart_chunk_size : Int64
+
+    # Returns `true` if TLS/HTTPS is enabled for requests to `#endpoint`.
     getter? use_tls : Bool
+
+    # Chunk size in bytes used by `RangeReadIO` for `#open_read` / `#open_read_io`.
     getter range_chunk_size : Int32
+
+    # Maximum cached chunks per `RangeReadIO` instance.
     getter range_max_cached_chunks : Int32
 
     @base_uri : URI
@@ -80,6 +151,18 @@ module ObjectStore
     @write_timeout : Time::Span
 
     # Parses a `gs://bucket[/prefix]` URI and returns a configured `GCSObjectStore`.
+    #
+    # Extracts the bucket name from the URI host and the optional prefix from the
+    # URL-decoded URI path, forwarding all remaining options to `#initialize`.
+    # Raises `ArgumentError` if the URI scheme is not `"gs"` or the bucket name
+    # is empty.
+    #
+    # ```
+    # store = ObjectStore::GCSObjectStore.from_uri(
+    #   "gs://analytics-lake/warehouse/events",
+    #   credentials_provider: ObjectStore::ServiceAccountGCSCredentialsProvider.from_file("/etc/gcp/sa.json"),
+    # )
+    # ```
     def self.from_uri(
       uri : String,
       credentials_provider : GCSCredentialsProvider? = nil,
@@ -132,22 +215,53 @@ module ObjectStore
 
     # Percent-encodes a GCS object name as a single URI path segment (encoding
     # `/` as `%2F` as required by the GCS JSON API).
+    #
+    # ```
+    # ObjectStore::GCSObjectStore.encode_object_name("a/b/file.txt") # => "a%2Fb%2Ffile.txt"
+    # ```
     def self.encode_object_name(name : String) : String
       URI.encode_path_segment(name)
     end
 
     # Parses a GCS JSON object metadata document into `ObjectMeta`.
+    #
+    # Maps `name` (with optional `strip_prefix` removed) to `ObjectMeta#path`,
+    # `size` to `ObjectMeta#size`, `etag` to `ObjectMeta#e_tag`, `generation`
+    # to `ObjectMeta#version`, and `updated` (falling back to `timeCreated`) to
+    # `ObjectMeta#last_modified`.
+    #
+    # ```
+    # meta = ObjectStore::GCSObjectStore.parse_object_meta(
+    #   %({"name":"warehouse/a.bin","size":"42","etag":"abc","generation":"1"}),
+    #   strip_prefix: "warehouse/",
+    # )
+    # meta.path # => "a.bin"
+    # meta.size # => 42_i64
+    # ```
     def self.parse_object_meta(json_body : String, fallback_path : String = "", strip_prefix : String = "") : ObjectMeta
       scanner = ListJsonScanner.new(json_body)
       scanner.parse_single_object(fallback_path: fallback_path, strip_prefix: strip_prefix)
     end
 
     # Parses a GCS JSON `objects.list` response page into `ListPage`.
+    #
+    # Extracts `items`, `prefixes`, and `nextPageToken`, removing `strip_prefix`
+    # from object paths and common prefixes when present.
+    #
+    # ```
+    # page = ObjectStore::GCSObjectStore.parse_list_json(
+    #   %({"items":[{"name":"dir/a.txt","size":"5"}],"prefixes":["dir/sub/"]}),
+    #   strip_prefix: "dir/",
+    # )
+    # page.items.map(&.path) # => ["a.txt"]
+    # page.prefixes          # => ["sub/"]
+    # ```
     def self.parse_list_json(json_body : String, strip_prefix : String = "") : ListPage
       scanner = ListJsonScanner.new(json_body)
       scanner.parse_list_page(strip_prefix: strip_prefix)
     end
 
+    # :nodoc:
     # Fast, RFC 8259-compliant streaming UTF-8 JSON scanner for GCS metadata
     # and `objects.list` payloads. Uses SWAR 8-byte string scanning, single-pass
     # ASCII String construction, unaligned integer key matching, direct decimal
@@ -1051,6 +1165,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def self.strip_store_prefix(key : String, prefix_with_slash : String) : String
       if !prefix_with_slash.empty? && key.starts_with?(prefix_with_slash)
         key[prefix_with_slash.size..]
@@ -1059,11 +1174,13 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def self.parse_rfc3339_quietly(str : String) : Time?
       return nil if str.empty?
       parse_rfc3339_bytes(str.to_unsafe, str.bytesize)
     end
 
+    # :nodoc:
     # Fast inline RFC 3339 UTC byte parser (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`).
     # Falls back to `Time.parse_rfc3339` for non-UTC offsets or exotic inputs.
     protected def self.parse_rfc3339_bytes(ptr : UInt8*, len : Int32) : Time?
@@ -1149,6 +1266,44 @@ module ObjectStore
       nil
     end
 
+    # Creates a new `GCSObjectStore` targeting `bucket`.
+    #
+    # ### Endpoint & Emulator Resolution
+    # When `endpoint` is `nil`, the store inspects `GCS_EMULATOR_HOST` and then
+    # `STORAGE_EMULATOR_HOST`. If either is set, requests target that emulator
+    # (prepending `http://` when no scheme is present); otherwise requests
+    # target `DEFAULT_ENDPOINT` (`https://storage.googleapis.com`).
+    #
+    # ### Credentials Resolution
+    # When `credentials_provider` is `nil`, defaults to
+    # `GCSCredentialsProviderChain.default(emulator_host: ...)`.
+    #
+    # ### Options
+    # - `bucket`: Non-empty GCS bucket name.
+    # - `prefix`: Optional object key prefix (leading/trailing `/` stripped).
+    # - `endpoint`: Custom GCS JSON API base URL.
+    # - `credentials_provider`: Custom `GCSCredentialsProvider`.
+    # - `connect_timeout`, `read_timeout`, `write_timeout`: HTTP client timeouts.
+    # - `max_pool_size`, `max_active_connections`: Keep-alive pool sizing.
+    # - `max_retries`, `base_backoff_ms`: Retry budget and base backoff delay.
+    # - `multipart_threshold`, `multipart_chunk_size`: Resumable upload threshold
+    #   and chunk size in bytes.
+    # - `use_tls`: Override TLS enablement (inferred from endpoint scheme when `nil`).
+    # - `tls_context`, `ca_certificates_path`: Custom OpenSSL TLS configuration.
+    # - `range_chunk_size`, `range_max_cached_chunks`: `RangeReadIO` read-ahead
+    #   chunk size and per-reader LRU cache capacity.
+    #
+    # Raises `ArgumentError` if `bucket` is empty, `max_retries < 0`,
+    # `multipart_threshold <= 0`, or `multipart_chunk_size <= 0`.
+    #
+    # ```
+    # store = ObjectStore::GCS.new(
+    #   bucket: "analytics-lake",
+    #   prefix: "warehouse",
+    #   credentials_provider: ObjectStore::ServiceAccountGCSCredentialsProvider.from_file("/etc/gcp/sa.json"),
+    #   max_retries: 5,
+    # )
+    # ```
     def initialize(
       @bucket : String,
       prefix : String = "",
@@ -1231,11 +1386,21 @@ module ObjectStore
       )
     end
 
+    # Closes all pooled HTTP connections held by this store.
     def close : Nil
       @connection_pool.close
     end
 
-    # Streaming seekable `IO` backed by `RangeReadIO` (never buffers whole object).
+    # Yields a streaming seekable `RangeReadIO` for `path` and closes it when
+    # the block returns. Never buffers the entire object in memory.
+    #
+    # ```
+    # store.open_read("data/events.parquet") do |io|
+    #   io.seek(-8, IO::Seek::End)
+    #   tail = Bytes.new(8)
+    #   io.read_fully(tail)
+    # end
+    # ```
     def open_read(path : String, &)
       io = open_read_io(path)
       begin
@@ -1245,6 +1410,9 @@ module ObjectStore
       end
     end
 
+    # Returns a streaming seekable `RangeReadIO` for `path` configured with
+    # `#range_chunk_size` and `#range_max_cached_chunks`. The caller is
+    # responsible for closing the returned `IO`.
     def open_read_io(path : String) : IO
       RangeReadIO.new(
         self,
@@ -1254,7 +1422,15 @@ module ObjectStore
       )
     end
 
-    # Starts a streaming GCS Resumable Upload implementing `MultipartUpload`.
+    # Starts a streaming GCS Resumable Upload (`GCSResumableUpload`) implementing
+    # `MultipartUpload` with `#multipart_chunk_size` chunks.
+    #
+    # ```
+    # upload = store.put_multipart("exports/archive.bin")
+    # upload.put_part(part1)
+    # upload.put_part(part2)
+    # upload.complete
+    # ```
     def put_multipart(path : String) : MultipartUpload
       GCSResumableUpload.new(
         store: self,
@@ -1263,8 +1439,18 @@ module ObjectStore
       )
     end
 
-    # Streaming write that performs a single media upload for small payloads and
-    # seamlessly spills to Resumable Upload once `@multipart_threshold` is reached.
+    # Yields a write-only `GCSWriteIO` for `path`, committing the object when
+    # the block returns or aborting the upload if an exception is raised.
+    #
+    # Uses a single-shot media upload if total bytes remain below
+    # `#multipart_threshold`, and seamlessly spills to a `GCSResumableUpload`
+    # once `#multipart_threshold` is reached.
+    #
+    # ```
+    # store.open_write("exports/output.ndjson") do |io|
+    #   io << %({"ok":true}\n)
+    # end
+    # ```
     def open_write(path : String, &) : Nil
       writer = GCSWriteIO.new(
         store: self,
@@ -1284,6 +1470,10 @@ module ObjectStore
       end
     end
 
+    # Downloads and returns the full contents of `path`.
+    #
+    # Raises `ObjectStore::NotFoundError` on HTTP 404 or `ObjectStore::Error`
+    # on other failures.
     def get(path : String) : Bytes
       resource = "#{object_metadata_resource(path)}?alt=media"
       execute_authed("GET", resource) do |resp|
@@ -1298,6 +1488,8 @@ module ObjectStore
       end
     end
 
+    # Downloads and returns the contents of `path`, or `nil` if the object does
+    # not exist (HTTP 404).
     def get_if_exists(path : String) : Bytes?
       resource = "#{object_metadata_resource(path)}?alt=media"
       execute_authed("GET", resource) do |resp|
@@ -1313,6 +1505,21 @@ module ObjectStore
       end
     end
 
+    # Performs a conditional GET of `path` using `GetOptions` (`if_match` /
+    # `if_none_match`).
+    #
+    # Raises `ObjectStore::NotModifiedError` on HTTP 304,
+    # `ObjectStore::PreconditionFailedError` on HTTP 412,
+    # `ObjectStore::NotFoundError` on HTTP 404, or `ObjectStore::Error` on other
+    # failures.
+    #
+    # ```
+    # meta = store.head("state/cursor.json")
+    # bytes = store.get_opts(
+    #   "state/cursor.json",
+    #   ObjectStore::GetOptions.new(if_match: meta.e_tag),
+    # )
+    # ```
     def get_opts(path : String, options : GetOptions) : Bytes
       resource = "#{object_metadata_resource(path)}?alt=media"
       headers = HTTP::Headers.new
@@ -1343,6 +1550,15 @@ module ObjectStore
       end
     end
 
+    # Fetches up to `length` bytes starting at `offset` using an HTTP `Range`
+    # request.
+    #
+    # Returns `Bytes.empty` if `length <= 0` or `offset` is past the end of the
+    # object (HTTP 416). Raises `ObjectStore::NotFoundError` on HTTP 404.
+    #
+    # ```
+    # header = store.get_range("data/file.parquet", offset: 0_i64, length: 4_i64)
+    # ```
     def get_range(path : String, offset : Int64, length : Int64) : Bytes
       return Bytes.empty if length <= 0_i64
       start = offset < 0_i64 ? 0_i64 : offset
@@ -1379,6 +1595,10 @@ module ObjectStore
       end
     end
 
+    # Fetches GCS JSON object metadata for `path` and returns `ObjectMeta`
+    # (`path`, `size`, `last_modified`, `e_tag`, and GCS generation as `version`).
+    #
+    # Raises `ObjectStore::NotFoundError` on HTTP 404.
     def head(path : String) : ObjectMeta
       resource = object_metadata_resource(path)
       body = execute_authed("GET", resource) do |resp|
@@ -1394,10 +1614,14 @@ module ObjectStore
       GCSObjectStore.parse_object_meta(body, fallback_path: full_key(path), strip_prefix: @prefix_with_slash)
     end
 
+    # Returns the byte size of `path` via `#head`. Raises
+    # `ObjectStore::NotFoundError` if the object does not exist.
     def head_size(path : String) : Int64
       head(path).size
     end
 
+    # Returns `true` if `path` exists in the bucket, or `false` on HTTP 404.
+    # Uses a lightweight `?fields=name` metadata query.
     def exists?(path : String) : Bool
       resource = "#{object_metadata_resource(path)}?fields=name"
       execute_authed("GET", resource) do |resp|
@@ -1414,6 +1638,10 @@ module ObjectStore
       end
     end
 
+    # Uploads `data` to `path`, overwriting any existing object.
+    #
+    # Uses a resumable upload when `data.size >= multipart_threshold`, or a
+    # single-shot media upload otherwise.
     def put(path : String, data : Bytes) : Nil
       if data.size.to_i64 >= @multipart_threshold && data.size > 0
         put_via_resumable(path, data)
@@ -1422,6 +1650,10 @@ module ObjectStore
       end
     end
 
+    # Atomically creates `path` with `data` only if it does not already exist
+    # (`ifGenerationMatch=0`).
+    #
+    # Returns `true` if created, or `false` if the object already exists.
     def put_if_absent(path : String, data : Bytes) : Bool
       if data.size.to_i64 >= @multipart_threshold && data.size > 0
         begin
@@ -1440,6 +1672,25 @@ module ObjectStore
       end
     end
 
+    # Uploads `data` to `path` with conditional write semantics (`PutMode`) and
+    # returns the resulting `ObjectMeta`.
+    #
+    # - `PutMode::Overwrite`: unconditionally overwrites the object.
+    # - `PutMode::Create`: sets `ifGenerationMatch=0`; raises
+    #   `ObjectStore::PreconditionFailedError` if the object already exists.
+    # - `PutMode.update(cond)`: passes `ifGenerationMatch=<cond>` when `cond` is
+    #   a numeric GCS generation string (such as `ObjectMeta#version`), or an
+    #   `If-Match` header otherwise (such as `ObjectMeta#e_tag`); raises
+    #   `ObjectStore::PreconditionFailedError` on mismatch.
+    #
+    # ```
+    # meta = store.put_opts("state.json", %({"v":1}).to_slice, ObjectStore::PutMode::Create)
+    # next_meta = store.put_opts(
+    #   "state.json",
+    #   %({"v":2}).to_slice,
+    #   ObjectStore::PutMode.update(meta.version.not_nil!),
+    # )
+    # ```
     def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
       case mode.kind
       when .overwrite?
@@ -1458,6 +1709,11 @@ module ObjectStore
       end
     end
 
+    # Lists all object paths under `prefix` (automatically following
+    # `nextPageToken` pagination) and returns them sorted lexicographically.
+    #
+    # When `max_results` is provided, sets the `maxResults` page size parameter
+    # on each GCS `objects.list` request (must be positive).
     def list(prefix : String = "", max_results : Int32? = nil) : Array(String)
       if mr = max_results
         raise ArgumentError.new("max_results must be positive") if mr <= 0
@@ -1491,6 +1747,15 @@ module ObjectStore
       keys.sort!
     end
 
+    # Lists objects and `"/"`-delimited directory prefixes directly under
+    # `prefix`, automatically following pagination and returning a `ListResult`
+    # with sorted `objects` and `common_prefixes`.
+    #
+    # ```
+    # res = store.list_with_delimiter("warehouse/")
+    # res.objects.each { |obj| puts "#{obj.path} (#{obj.size} bytes)" }
+    # res.common_prefixes.each { |dir| puts "dir: #{dir}" }
+    # ```
     def list_with_delimiter(prefix : String = "") : ListResult
       full_prefix = full_list_prefix(prefix)
       objects = [] of ObjectMeta
@@ -1523,6 +1788,7 @@ module ObjectStore
       ListResult.new(objects: objects, common_prefixes: common_prefixes.to_a.sort!)
     end
 
+    # Deletes `path`. Succeeds idempotently if the object does not exist (HTTP 404).
     def delete(path : String) : Nil
       resource = object_metadata_resource(path)
       execute_authed("DELETE", resource) do |resp|
@@ -1535,6 +1801,11 @@ module ObjectStore
       end
     end
 
+    # Deletes all objects in `paths` concurrently using up to
+    # `DEFAULT_DELETE_CONCURRENCY` fibers and returns `paths.size`.
+    #
+    # Cancels remaining workers and re-raises the first error if any deletion
+    # fails.
     def delete_many(paths : Array(String)) : Int32
       return 0 if paths.empty?
       if paths.size == 1
@@ -1572,16 +1843,29 @@ module ObjectStore
       paths.size
     end
 
-    # Server-side native GCS rewrite/copy API:
-    # `POST /storage/v1/b/{bucket}/o/{src}/rewriteTo/b/{bucket}/o/{dst}`
+    # Copies `from` to `to` within the same bucket using the native server-side
+    # GCS rewrite API (`POST /storage/v1/b/{bucket}/o/{src}/rewriteTo/...`),
+    # following multi-step `rewriteToken` responses automatically.
+    #
+    # Raises `ObjectStore::NotFoundError` if `from` does not exist.
     def copy(from : String, to : String) : Nil
       rewrite_object(from, to, if_generation_match: nil)
     end
 
+    # Copies `from` to `to` server-side only if `to` does not already exist
+    # (`ifGenerationMatch=0`).
+    #
+    # Raises `ObjectStore::PreconditionFailedError` if `to` already exists, or
+    # `ObjectStore::NotFoundError` if `from` does not exist.
     def copy_if_not_exists(from : String, to : String) : Nil
       rewrite_object(from, to, if_generation_match: "0")
     end
 
+    # Renames `from` to `to` by performing a server-side `#copy` followed by
+    # `#delete` of `from`.
+    #
+    # If `from` and `to` resolve to the same key, verifies that the object
+    # exists via `#head_size` and returns without modifying it.
     def rename(from : String, to : String) : Nil
       if full_key(from) == full_key(to)
         head_size(from)
@@ -1593,6 +1877,7 @@ module ObjectStore
 
     # --- Protected primitives for `GCSResumableUpload` & `GCSWriteIO` ---
 
+    # :nodoc:
     protected def put_single_object(
       path : String,
       data : Bytes,
@@ -1610,6 +1895,7 @@ module ObjectStore
       nil
     end
 
+    # :nodoc:
     protected def put_single_object_meta(
       path : String,
       data : Bytes,
@@ -1648,6 +1934,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def initiate_resumable_upload(
       path : String,
       content_type : String = "application/octet-stream",
@@ -1682,6 +1969,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def upload_resumable_chunk(
       session_uri : String,
       chunk : Bytes,
@@ -1776,6 +2064,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def abort_resumable_upload(session_uri : String) : Nil
       execute_session_uri("DELETE", session_uri) do |resp|
         status = resp.status_code
@@ -2138,5 +2427,10 @@ module ObjectStore
     end
   end
 
+  # Short alias for `GCSObjectStore`.
+  #
+  # ```
+  # store = ObjectStore::GCS.from_uri("gs://analytics-lake/warehouse")
+  # ```
   alias GCS = GCSObjectStore
 end
